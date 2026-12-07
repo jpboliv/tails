@@ -1,13 +1,14 @@
 // tails map against Git's edge cases: copies, user configuration, process count, path bytes, partial clones.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import { renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { delimiter, join } from "node:path";
 import { createHash } from "node:crypto";
 import { renderMapSite } from "../src/map-site.js";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { readCommitHunks, readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
+import { readCommitHunks, readFileHunks, readHistoryMap, readCommitPatch, type HistoryMap } from "../src/history-map.js";
 import { cli, git, read, tmp } from "./helpers.js";
 import { assertMatchesGit, commit, history, plainGit, repository, withEnv } from "./map-helpers.js";
 
@@ -123,30 +124,44 @@ test("F4: a hostile Git configuration changes neither map.json nor the hunks", (
   assertMatchesGit(repo, map); // F10
 });
 
-test("F5: one Git process reads the hunks of all the files in a commit", () => {
+test("F5: a resolved commit takes one diff-tree and two selections reuse its patches", (t) => {
   const repo = repository();
   writeFileSync(join(repo, "one.txt"), "1\n");
-  const small = commit(repo, "one file");
+  commit(repo, "one file");
   for (let i = 0; i < 20; i++) writeFileSync(join(repo, `f${i}.txt`), `${i}\n`);
-  const big = commit(repo, "twenty files");
-  // A logging `git` first on PATH records every Git process that Tails starts.
-  const bin = tmp();
-  const log = join(bin, "calls.log");
-  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-  writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  const calls = (read: () => void): string[] => {
-    writeFileSync(log, "");
-    withEnv({ PATH: `${bin}${delimiter}${process.env.PATH}` }, read);
-    return readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => /(?:^| )(rev-parse|cat-file|diff-tree|log|ls-tree|symbolic-ref|config)(?: |$)/.exec(line)?.[1] ?? line);
-  };
-  const smallCalls = calls(() => assert.equal(readCommitHunks(repo, small).size, 1));
-  const bigCalls = calls(() => assert.equal(readCommitHunks(repo, big).size, 20));
-  const fallback = readHistoryMap(repo).attributes?.repository === "unavailable";
-  assert.deepEqual(bigCalls, ["rev-parse", "rev-parse", "rev-parse", "cat-file", "diff-tree", ...(fallback ? ["rev-parse", "diff-tree"] : [])]);
-  assert.deepEqual(smallCalls, bigCalls);
-  // readFileHunks no longer rebuilds the map: no git log, no ls-tree of the whole head tree.
-  assert.deepEqual(calls(() => assert.equal(readFileHunks(repo, big, "f7.txt").length, 1)), bigCalls);
-  assertMatchesGit(repo, readHistoryMap(repo)); // F10
+  commit(repo, "twenty files");
+  const map = readHistoryMap(repo);
+  const source = { tip: map.head, unavailable: map.attributes?.repository === "unavailable" };
+  const calls: string[][] = [];
+  const original = childProcess.execFileSync;
+  const runner = t.mock.method(childProcess, "execFileSync", (cmd: string, args: string[], options: object) => {
+    assert.equal(cmd, "git");
+    calls.push(args);
+    return Reflect.apply(original, childProcess, [cmd, args, options]);
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const c of map.commits) {
+      // The map already knows whether Git needs the empty-worktree attribute fallback.
+      for (const unavailable of new Set([source.unavailable, true])) {
+        calls.length = 0;
+        const patches = readCommitPatch(map.repository, c, { ...source, unavailable });
+        assert.equal(patches.size, c.changes.length);
+        for (const ch of c.changes.slice(0, 2)) {
+          const expected = ch.path === "one.txt" ? "1" : ch.path.slice(1, -4);
+          assert.equal(patches.get(ch.path)?.hunks?.[0]?.lines[0]?.text, expected);
+        }
+        assert.equal(calls.length, 1);
+        const argv = calls[0]!;
+        assert.ok(argv.includes("diff-tree"));
+        assert.deepEqual(argv.slice(-c.parents.length - 2), [...c.parents, c.sha, "--"]);
+      }
+    }
+    calls.length = 0;
+    assert.equal(readFileHunks(repo, "HEAD", "f7.txt")[0]?.lines[0]?.text, "7");
+    assert.deepEqual(calls.filter((args) => args.includes("-p")).map((args) => args.slice(args.indexOf("--") + 1)), [[String.raw`:(top,glob)\f7.txt`]]);
+  } finally { runner.mock.restore(); syncBuiltinESMExports(); }
+  assertMatchesGit(repo, map);
 });
 
 test("F6: paths that are not valid UTF-8 keep distinct, lossless names in IDs, files and hunks", () => {

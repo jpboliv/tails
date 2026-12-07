@@ -10,10 +10,13 @@ import { execFileSync } from "node:child_process";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import { pathText, readCommitPatch, type ChangeStatus, type FileHunk, type FilePatch, type HistoryMap, type MapChange, type MapCommit } from "./history-map.js";
+import { pathBytes, pathText, readCommitPatch, type ChangeStatus, type FileHunk, type FilePatch, type HistoryMap, type MapChange, type MapCommit } from "./history-map.js";
 import { esc, page, rel } from "./html.js";
 import { TailsInputError } from "./model.js";
 import { plural } from "./util.js";
+import { createMapTree, TREE_PAGE_SIZE } from "./map-tree.js";
+
+export { pathBytes } from "./history-map.js";
 
 /** The largest earlier version of a file that gets a source page. */
 export const SOURCE_LIMIT = 512 << 10;
@@ -64,22 +67,6 @@ export function hasSource(c: MapCommit, ch: MapChange, patch?: FilePatch): boole
 }
 
 const NUL = 0x00, NEWLINE = 0x0a;
-const UNESCAPE: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 0x22, "\\": 0x5c };
-
-/** The bytes of a path as map.json writes it: the inverse of the Git-style quoting in history-map.ts (F6). */
-export function pathBytes(text: string): Buffer {
-  if (text.length < 2 || text[0] !== '"' || !text.endsWith('"')) return Buffer.from(text, "utf8");
-  const bytes: number[] = [];
-  for (let i = 1; i < text.length - 1; i++) {
-    const ch = text[i]!;
-    if (ch !== "\\") { bytes.push(ch.charCodeAt(0)); continue; }
-    const next = text[++i]!;
-    if (next >= "0" && next <= "7") { bytes.push(parseInt(text.slice(i, i + 3), 8)); i += 2; }
-    else bytes.push(UNESCAPE[next] ?? next.charCodeAt(0));
-  }
-  return Buffer.from(bytes);
-}
-
 /** Git in `repository`. As for the map, Git never fetches a missing object or asks for credentials. */
 export function gitIn(repository: string): GitRunner {
   return (args, options = {}) => {
@@ -195,7 +182,9 @@ function indexHtml(map: HistoryMap): string {
     return `<li><button type="button" class="commit" data-commit="${i}" aria-pressed="false">` +
       `<span class="sha">${c.sha.slice(0, 7)}</span><span class="subj">${esc(c.subject)}</span>` +
       `<span class="meta">${c.parents.length > 1 ? '<span class="merge">merge</span> ' : ""}<span class="who">${esc(c.author)}</span> · ` +
-      `<time datetime="${esc(c.authorDate)}" title="${esc(c.authorDate)}">${esc(c.authorDate.slice(0, 10))}</time> · <span class="count">${count}</span></span></button></li>`;
+      `<time datetime="${esc(c.authorDate)}" title="${esc(c.authorDate)}">${esc(c.authorDate.slice(0, 10))}</time> · <span class="count">${count}</span></span></button>` +
+      `<span class="commit-points" role="group" aria-label="Layout endpoints for ${esc(c.subject)}">` +
+      `<button type="button" data-from="${i}">From</button><button type="button" data-to="${i}">To</button></span></li>`;
   });
   const paths = new Set(map.files.map((file) => file.path));
   for (const c of map.commits) for (const ch of c.changes) {
@@ -218,12 +207,21 @@ function indexHtml(map: HistoryMap): string {
   const body = `<div class="map-app">
 <section class="map-col map-commits" aria-labelledby="map-commits-h">
 <h2 id="map-commits-h">Commits <span class="muted small">${plural(map.commits.length, "commit")}, newest first</span></h2>
+<div class="layout-controls">
+<button type="button" data-compare aria-controls="layout-points" aria-pressed="false"${map.commits.length < 2 ? " disabled" : ""}>Compare layouts</button>
+<fieldset id="layout-points" data-lens hidden><legend>Compare commit snapshots</legend>
+${["From", "To"].map((label, i) => `<label for="point-${i}">${label} commit</label>
+<output for="point-${i}"></output><input id="point-${i}" type="range" min="0" max="${map.commits.length - 1}" value="${i ? map.commits.length - 1 : 0}">`).join("\n")}
+</fieldset></div>
 <ol class="commits">
 ${commits.join("\n")}
 </ol>
 </section>
 <section class="map-col map-files" aria-labelledby="map-files-h">
 <h2 id="map-files-h">Files <span class="muted small" data-summary>${plural(map.files.length, "path")}</span></h2>
+<nav class="tree-pages" aria-label="File tree pages" data-tree-pages hidden>
+<button type="button" data-prev>Previous paths</button><output aria-live="polite"></output><button type="button" data-next>Next paths</button>
+</nav>
 <ul class="ftree" data-tree></ul>
 <noscript><p class="empty">The tree and the diffs need JavaScript.</p></noscript>
 </section>
@@ -263,13 +261,12 @@ function sourceHtml(map: HistoryMap, c: MapCommit, ch: MapChange, index: number,
 /** Writes the site through `emit`, one file at a time: index.html, the hunk files, then the source pages. */
 export function writeMapSite(map: HistoryMap, emit: (path: string, content: string) => void, options: MapSiteOptions = {}): void {
   const attributes = { tip: map.head, unavailable: map.attributes?.repository === "unavailable" };
-  const readPatch = options.readPatch ?? ((sha: string) => readCommitPatch(map.repository, sha, attributes, true));
   const git = options.git ?? gitIn(map.repository);
   emit("index.html", indexHtml(map));
   const wanted: { c: MapCommit; ch: MapChange; index: number; oldBlob: string; gitlink: boolean }[] = [];
   for (const c of map.commits) {
     if (c.firstParentMissing || !c.changes.length) continue;
-    const patches = readPatch(c.sha);
+    const patches = options.readPatch?.(c.sha) ?? readCommitPatch(map.repository, c, attributes, { changes: c.changes, fileLimit: DIFF_LIMIT });
     c.changes.forEach((ch, index) => {
       const patch = patches.get(ch.path);
       if (!patch) throw new TailsInputError(`${c.sha}: missing patch record for ${ch.path}`);
@@ -297,6 +294,16 @@ main:has(>.map-app){max-width:none;padding:12px 16px 24px}
 .map-app{display:grid;grid-template-columns:minmax(240px,1fr) minmax(240px,1fr) minmax(0,2.2fr);gap:12px;align-items:start}
 .map-col{min-width:0;border:1px solid var(--line);border-radius:var(--r-block);background:var(--surface);position:sticky;top:60px;max-height:calc(100vh - 72px);overflow:auto;overscroll-behavior:contain}
 .map-col>h2{margin:0;padding:9px 12px;font-size:13px;border-bottom:1px solid var(--line);background:var(--surface);position:sticky;top:0;z-index:1;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.layout-controls,.tree-pages{padding:6px 10px}
+.layout-controls button,.commit-points button,.tree-pages button,.change-pages button{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-button);padding:3px 8px;cursor:pointer}
+.layout-controls fieldset{margin:8px 0 0;padding:4px 8px 8px;border:1px solid var(--line);min-width:0}
+.layout-controls label{font-weight:600;display:block}.layout-controls output{font-size:12px;overflow-wrap:anywhere}.layout-controls input{display:block;width:100%;margin:2px 0 6px}
+.tree-pages:not([hidden]),.change-pages{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px}
+.tree-pages button:disabled,.change-pages button:disabled{opacity:.55}
+.commit-points{display:none}.map-commits:has([data-compare][aria-pressed="true"]) .commit-points{display:flex;gap:4px}
+.commits li{display:flex;align-items:center}.commits .commit{min-width:0}.commit-points button{font-size:11px}
+.commit[data-endpoint] .sha::after{content:attr(data-endpoint);display:block;color:var(--accent)}
+.ftree .row[data-layout="added"]{box-shadow:inset 2px 0 var(--ok)}.ftree .row[data-layout="removed"]{box-shadow:inset 2px 0 var(--err)}
 .commits{list-style:none;margin:0;padding:4px}
 .commit{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 8px;width:100%;text-align:left;font:inherit;color:var(--text);background:none;border:0;border-radius:var(--r-button);padding:6px 8px;cursor:pointer}
 .commit:hover{background:var(--hover)}
@@ -356,73 +363,41 @@ main:has(>.map-app){max-width:none;padding:12px 16px 24px}
 const MAP_JS = String.raw`(function(){
 "use strict";
 var data=JSON.parse(document.getElementById("map-data").textContent);
-var treeEl=document.querySelector("[data-tree]"),diffEl=document.querySelector("[data-diff]"),summaryEl=document.querySelector("[data-summary]");
+var diffEl=document.querySelector("[data-diff]");
 var commitButtons=Array.prototype.slice.call(document.querySelectorAll("button.commit"));
 var LABEL={added:"added",modified:"modified",deleted:"deleted",renamed:"renamed",copied:"copied","type-changed":"type changed"};
 function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined&&text!==null)e.textContent=String(text);return e}
-function cmp(a,b){return a<b?-1:a>b?1:0}
 function counts(box,a,d){box.appendChild(el("span","a","+"+a));box.appendChild(el("span","d","−"+d))}
-function segments(p){return Object.hasOwn(data.components,p)?data.components[p]:p.split("/").map(function(name){return [name,name]})}
-var root={key:"",name:"",dirs:new Map(),files:[],parent:null,open:true,rendered:false,list:treeEl};
-var fileNodes=new Map(),shownDirs=[],shownFiles=[];
-function ensureFile(path,deleted){var leaf=fileNodes.get(path);if(leaf)return leaf;var s=segments(path),node=root;
-for(var i=0;i<s.length-1;i++){var key=s[i][0],name=s[i][1],d=node.dirs.get(key);if(!d){d={key:node.key+name+"/",name:name,dirs:new Map(),files:[],parent:node,open:false,rendered:false,auto:false};node.dirs.set(key,d)}node=d}
-leaf={path:path,name:s[s.length-1][1],deleted:!!deleted,parent:node};node.files.push(leaf);fileNodes.set(path,leaf);return leaf}
-data.files.forEach(function(f){ensureFile(f.path,f.status==="deleted")});
-data.commits.forEach(function(c){c.changes.forEach(function(ch){ensureFile(ch.path);if(ch.oldPath!==undefined)ensureFile(ch.oldPath)})});
 var current=null,token=0;
-function renderDir(node){node.rendered=true;var frag=document.createDocumentFragment();
-Array.from(node.dirs.values()).sort(function(a,b){return cmp(a.name,b.name)}).forEach(function(d){frag.appendChild(dirItem(d))});
-node.files.slice().sort(function(a,b){return cmp(a.name,b.name)}).forEach(function(f){frag.appendChild(fileItem(f))});
-node.list.appendChild(frag)}
-function dirItem(d){var li=el("li","dir"),b=el("button","row");b.type="button";b.setAttribute("aria-expanded","false");b.dataset.dir=d.key;
-b.appendChild(el("span","caret"));b.appendChild(el("span","name",d.name));d.badge=el("span","ct");b.appendChild(d.badge);
-b.addEventListener("click",function(){d.auto=false;toggle(d,!d.open)});d.el=b;d.list=el("ul");d.list.hidden=true;li.appendChild(b);li.appendChild(d.list);shownDirs.push(d);paintDir(d);return li}
-function fileItem(f){var li=el("li","file"),b=el("button","row"+(f.deleted?" deleted":""));b.type="button";b.dataset.path=f.path;
-b.appendChild(el("span","name",f.name));if(f.path[0]==='"')b.title=f.path;
-if(f.deleted){var g=el("span","gone","deleted");g.title="Not in the tree at the newest commit of the map";b.appendChild(g)}
-f.badge=el("span","ct");b.appendChild(f.badge);
-b.addEventListener("click",function(){var hit=current&&current.byPath.get(f.path);if(hit)selectFile(hit.index)});
-f.el=b;li.appendChild(b);shownFiles.push(f);paintFile(f);return li}
-function toggle(d,open){d.open=open;if(open&&!d.rendered)renderDir(d);d.list.hidden=!open;d.el.setAttribute("aria-expanded",open?"true":"false")}
-function ancestors(node){var chain=[];for(var n=node;n&&n!==root;n=n.parent)chain.unshift(n);return chain}
-function paintDir(d){var s=current&&current.dirs.get(d);d.el.classList.toggle("changed",!!s);d.badge.textContent="";d.el.removeAttribute("title");
-if(s){d.el.title=s.n+(s.n===1?" changed file":" changed files");if(s.n>s.b)counts(d.badge,s.a,s.d);else d.badge.appendChild(el("span","st st-binary","binary"))}}
-function paintFile(f){var hit=current&&current.byPath.get(f.path);f.el.classList.toggle("changed",!!hit);f.badge.textContent="";f.el.removeAttribute("aria-current");
-if(!hit)return;var ch=hit.change;
-if(hit.role==="old"){f.badge.appendChild(el("span","st st-old","renamed away"))}
-else{f.badge.appendChild(el("span","st st-"+ch.status,LABEL[ch.status]||ch.status));if(ch.binary)f.badge.appendChild(el("span","st st-binary","binary"));else counts(f.badge,ch.added,ch.deleted)}
-if(current.file===hit.index)f.el.setAttribute("aria-current","true")}
-function paint(){shownDirs.forEach(paintDir);shownFiles.forEach(paintFile)}
+performance.mark("tails:tree-start");
+var tree=(${createMapTree.toString()})(data,${TREE_PAGE_SIZE},selectFile,selectCommit,function(){
+  current=null;token++;if(location.hash)setHash("");
+  diffEl.replaceChildren(el("p","empty","Select a commit to read its file diffs."));
+});
 function setHash(h){try{history.replaceState(null,"","#"+h)}catch(e){}}
-function selectCommit(ci){var c=data.commits[ci];commitButtons.forEach(function(b,i){b.setAttribute("aria-pressed",i===ci?"true":"false")});
-var byPath=new Map(),dirs=new Map(),need=new Set(),added=0,deleted=0;
-c.changes.forEach(function(ch,i){byPath.set(ch.path,{index:i,change:ch,role:"new"});
-if(ch.status==="renamed"&&!byPath.has(ch.oldPath))byPath.set(ch.oldPath,{index:i,change:ch,role:"old"});
-if(!ch.binary){added+=ch.added;deleted+=ch.deleted}
-var folders=new Set(ancestors(fileNodes.get(ch.path).parent));
-if(ch.status==="renamed")ancestors(fileNodes.get(ch.oldPath).parent).forEach(function(d){folders.add(d)});
-folders.forEach(function(d){need.add(d);var s=dirs.get(d);if(!s){s={a:0,d:0,n:0,b:0};dirs.set(d,s)}s.n++;if(ch.binary)s.b++;else{s.a+=ch.added;s.d+=ch.deleted}})});
-current={index:ci,commit:c,byPath:byPath,dirs:dirs,file:null};
-// Folders this map opened for the last commit close again, unless this commit needs them too.
-shownDirs.forEach(function(d){if(d.auto&&d.open&&!need.has(d)){d.auto=false;toggle(d,false)}});
-Array.from(need).sort(function(a,b){return a.key.length-b.key.length}).forEach(function(d){if(!d.open){d.auto=true;toggle(d,true)}});
-paint();
-summaryEl.textContent=c.missing?"first parent not in this clone":c.changes.length+(c.changes.length===1?" changed path":" changed paths")+", +"+added+" −"+deleted;
-showCommit(c);setHash(c.sha)}
+function selectCommit(ci){var c=data.commits[ci];current={index:ci,commit:c,file:null};
+tree.selectCommit(ci);showCommit(c);setHash(c.sha)}
 function showCommit(c){token++;diffEl.textContent="";var box=el("div","dcommit");box.appendChild(el("h3",null,c.subject));
 box.appendChild(el("p","muted small",c.sha.slice(0,7)+(c.missing?" · its first parent is not in this clone, so its changes are unknown":"")));diffEl.appendChild(box);
 if(!c.changes.length){if(!c.missing)diffEl.appendChild(el("p","empty","No files changed."));return}
-var list=el("ul","dchanges");c.changes.forEach(function(ch,i){var li=el("li"),b=el("button");b.type="button";
+var list=el("ul","dchanges"),start=0,limit=${TREE_PAGE_SIZE};
+function draw(){list.textContent="";c.changes.slice(start,start+limit).forEach(function(ch,offset){
+var i=start+offset,li=el("li"),b=el("button");b.type="button";
 b.appendChild(el("span","st st-"+ch.status,LABEL[ch.status]||ch.status));b.appendChild(el("span","p",ch.oldPath!==undefined?ch.oldPath+" → "+ch.path:ch.path));
 var ct=el("span","ct");if(ch.binary)ct.appendChild(el("span","st st-binary","binary"));else counts(ct,ch.added,ch.deleted);b.appendChild(ct);
 b.addEventListener("click",function(){selectFile(i)});li.appendChild(b);list.appendChild(li)});
-diffEl.appendChild(el("p","muted small","Select a highlighted file in the tree, or one here."));diffEl.appendChild(list)}
+if(prev){prev.disabled=start===0;next.disabled=start+limit>=c.changes.length;range.textContent=(start+1)+"–"+Math.min(start+limit,c.changes.length)+" of "+c.changes.length}}
+diffEl.appendChild(el("p","muted small","Select a highlighted file in the tree, or one here."));diffEl.appendChild(list);
+var prev,next,range;
+if(c.changes.length>limit){var nav=el("nav","change-pages");nav.setAttribute("aria-label","Changed files");
+prev=el("button",null,"Previous changes");next=el("button",null,"Next changes");range=el("output");
+prev.onclick=function(){start-=limit;draw()};next.onclick=function(){start+=limit;draw()};nav.append(prev,range,next);diffEl.append(nav)}
+draw()}
 function header(c,ch,i){var h=el("div","dhead");h.appendChild(el("span","st st-"+ch.status,LABEL[ch.status]||ch.status));
 var paths=el("div","dpaths");if(ch.oldPath!==undefined){paths.appendChild(el("code","from",ch.oldPath));paths.appendChild(el("span","arrow","→"))}
 paths.appendChild(el("code","to",ch.path));h.appendChild(paths);
 var ct=el("span","ct");if(ch.binary)ct.appendChild(el("span","st st-binary","binary"));else counts(ct,ch.added,ch.deleted);h.appendChild(ct);return h}
-function selectFile(i,line){var c=current.commit,ch=c.changes[i];current.file=i;paint();setHash(c.sha+"/"+i+(line?"/"+line:""));
+function selectFile(i,line){var c=current.commit,ch=c.changes[i];current.file=i;tree.selectFile(i);setHash(c.sha+"/"+i+(line?"/"+line:""));
 var mine=++token;diffEl.textContent="";var top=el("p","muted small");var back=el("a",null,"← "+c.sha.slice(0,7)+" "+c.subject);back.href="#"+c.sha;
 back.addEventListener("click",function(e){e.preventDefault();selectCommit(current.index)});top.appendChild(back);diffEl.appendChild(top);
 diffEl.appendChild(header(c,ch,i));var body=el("div","dbody");body.appendChild(el("p","empty","Loading the diff…"));diffEl.appendChild(body);
@@ -449,5 +424,7 @@ var ci=-1;data.commits.forEach(function(c,i){if(ci<0&&c.sha.indexOf(m[1])===0)ci
 if(!current||current.index!==ci)selectCommit(ci);if(m[2]===undefined)return;var i=Number(m[2]);if(i>=current.commit.changes.length)return;
 if(current.file!==i)selectFile(i,m[3]);else if(m[3])mark(current.commit.sha+"/"+i+"/"+m[3])}
 commitButtons.forEach(function(b){b.addEventListener("click",function(){selectCommit(Number(b.dataset.commit))})});
-renderDir(root);addEventListener("hashchange",fromHash);fromHash();
+addEventListener("hashchange",fromHash);fromHash();
+// The first frame lays out the clickable rows. The next frame records their availability.
+requestAnimationFrame(function(){requestAnimationFrame(function(){performance.mark("tails:tree-ready")})});
 })();`;

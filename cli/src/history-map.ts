@@ -2,7 +2,7 @@
 import { isUtf8 } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { TailsInputError } from "./model.js";
@@ -77,42 +77,64 @@ export class GitOutputTooLargeError extends GitBufferError {}
 
 interface AttributeSource { tip: string; unavailable?: boolean }
 
-/** Run Git with the pins. Output stays bytes, because paths need not be UTF-8 (F6). */
-function run(root: string, args: string[], options: string[] = [], env: NodeJS.ProcessEnv = {}): Buffer {
+interface PatchBounds { paths: Buffer[]; maxBuffer: number }
+
+/** Node encodes argv as UTF-8. Git's own (non-shell) alias parser can receive other path bytes
+ * through a private config file. Both quoting layers preserve literal quotes, backslashes and LF. */
+function withPathspec(args: string[], paths: Buffer[], execute: (argv: string[]) => Buffer): Buffer {
+  if (paths.every(isUtf8)) return execute([...args, ...paths.map((p) => p.toString())]);
+  const quote = (s: string) => '"' + s.replace(/["\\]/g, "\\$&") + '"';
+  const words = [...args, ...paths.map((p) => p.toString("latin1"))].map(quote).join(" ");
+  const dir = mkdtempSync(join(tmpdir(), "tails-pathspec-"));
   try {
-    return execFileSync("git", [...PINS.config, "--literal-pathspecs", "-C", root, ...options, ...args], {
-      stdio: ["ignore", "pipe", "pipe"], maxBuffer: MAX_OUTPUT,
-      env: { ...process.env, ...PINS.env, ...env },
+    const config = join(dir, "args");
+    writeFileSync(config, '[alias]\n tails-file-patch = ' + quote(words).replaceAll("\n", "\\n") + '\n', "latin1");
+    return execute(["-c", `include.path=${config}`, "tails-file-patch"]);
+  } finally { rmSync(dir, { recursive: true }); }
+}
+
+/** Run Git with the pins. Output stays bytes, because paths need not be UTF-8 (F6). */
+function run(root: string, args: string[], options: string[] = [], env: NodeJS.ProcessEnv = {}, bounds?: PatchBounds): Buffer {
+  const maxBuffer = bounds?.maxBuffer ?? MAX_OUTPUT;
+  try {
+    const pathMode = bounds ? "--no-literal-pathspecs" : "--literal-pathspecs";
+    const execute = (argv: string[]) => execFileSync("git", [...PINS.config, pathMode, "-C", root, ...options, ...argv], {
+      stdio: ["ignore", "pipe", "pipe"], maxBuffer,
+      env: { ...process.env, ...PINS.env, ...env,
+        ...(bounds && { GIT_GLOB_PATHSPECS: undefined, GIT_NOGLOB_PATHSPECS: undefined, GIT_ICASE_PATHSPECS: undefined }) },
     });
+    return bounds ? withPathspec(args, bounds.paths, execute) : execute(args);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOBUFS") throw e;
     const ErrorType = args[0] === "diff-tree" && args.includes("-p") ? GitOutputTooLargeError : GitBufferError;
-    throw new ErrorType(`${root}: git ${args[0]} printed more than ${MAX_OUTPUT >> 20} MiB, the most tails map reads at once`);
+    throw new ErrorType(`${root}: git ${args[0]} printed more than ${bounds ? maxBuffer + " bytes" : "64 MiB"}, the most tails map reads at once`);
   }
 }
 
 /** Older Git reads attributes from the worktree and then the index. Give it empty versions of both. */
-function runDiff(root: string, args: string[], source: AttributeSource): Buffer {
+function runDiff(root: string, args: string[], source: AttributeSource, bounds?: PatchBounds): Buffer {
   if (!source.unavailable) {
     try {
-      return run(root, args, [`--attr-source=${source.tip}`]);
+      return run(root, args, [`--attr-source=${source.tip}`], {}, bounds);
     } catch (e) {
       if (!/unknown (?:option|switch).*attr-source/i.test((e as { stderr?: Buffer }).stderr?.toString() ?? "")) throw e;
       source.unavailable = true;
     }
   }
-  const gitDir = text(root, ["rev-parse", "--absolute-git-dir"]).trimEnd();
+  // Git accepts a worktree's .git file here as well as an ordinary or bare Git directory.
+  const dotGit = resolve(root, process.env.GIT_DIR ?? ".git");
+  const gitDir = existsSync(dotGit) ? dotGit : root;
   const empty = mkdtempSync(join(tmpdir(), "tails-attributes-"));
   try {
-    return run(root, args, [`--git-dir=${gitDir}`, `--work-tree=${empty}`, "-C", empty], { GIT_INDEX_FILE: join(empty, "index") });
+    return run(root, args, [`--git-dir=${gitDir}`, `--work-tree=${empty}`, "-C", empty], { GIT_INDEX_FILE: join(empty, "index") }, bounds);
   } finally {
     rmdirSync(empty);
   }
 }
 
-function git(root: string, args: string[], source?: AttributeSource): Buffer {
+function git(root: string, args: string[], source?: AttributeSource, bounds?: PatchBounds): Buffer {
   try {
-    return source ? runDiff(root, args, source) : run(root, args);
+    return source ? runDiff(root, args, source, bounds) : run(root, args);
   } catch (e) {
     if (e instanceof TailsInputError) throw e;
     const stderr = (e as { stderr?: Buffer }).stderr?.toString("utf8").trim() || String(e);
@@ -213,6 +235,22 @@ export function pathText(bytes: Buffer): string {
     quoted += escape ? `\\${escape}` : byte < 0x20 || byte >= 0x7f ? `\\${byte.toString(8).padStart(3, "0")}` : String.fromCharCode(byte);
   }
   return `${quoted}"`;
+}
+
+const UNESCAPE: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 0x22, "\\": 0x5c };
+
+/** The bytes of a path as map.json writes it: the inverse of pathText. */
+export function pathBytes(text: string): Buffer {
+  if (text.length < 2 || text[0] !== '"' || !text.endsWith('"')) return Buffer.from(text, "utf8");
+  const bytes: number[] = [];
+  for (let i = 1; i < text.length - 1; i++) {
+    const ch = text[i]!;
+    if (ch !== "\\") { bytes.push(ch.charCodeAt(0)); continue; }
+    const next = text[++i]!;
+    if (next >= "0" && next <= "7") { bytes.push(parseInt(text.slice(i, i + 3), 8)); i += 2; }
+    else bytes.push(UNESCAPE[next] ?? next.charCodeAt(0));
+  }
+  return Buffer.from(bytes);
 }
 
 /** Split -z output into its byte fields. */
@@ -422,13 +460,20 @@ export interface FilePatch {
   hunks?: FileHunk[];
 }
 
+interface PatchRecord extends FilePatch {
+  newBlob: string;
+  code: string;
+  oldPath?: string;
+  rawBytes: number;
+}
+
 /**
  * Raw records come first, then a NUL, then the patch. Each record has one patch section, and a type
  * change has two (the old file removed, the new one added), in the same order. A section's `index`
  * line names its file versions, which proves that sections and records line up.
  */
-function parsePatch(output: Buffer, rawOnly = false): Map<string, FilePatch> {
-  const records: { path: string; typeChange: boolean; oldMode: string; oldBlob: string; newBlob: string }[] = [];
+function parsePatch(output: Buffer, rawOnly = false): Map<string, PatchRecord> {
+  const patches = new Map<string, PatchRecord>();
   let pos = 0;
   const field = (): Buffer => {
     const end = output.indexOf(NUL, pos);
@@ -438,21 +483,21 @@ function parsePatch(output: Buffer, rawOnly = false): Map<string, FilePatch> {
     return value;
   };
   while (output[pos] === COLON) {
+    const start = pos;
     const [mode = "", , oldBlob = "", newBlob = "", code = ""] = field().toString().split(" ");
     const first = pathText(field());
-    const path = code[0] === "R" || code[0] === "C" ? pathText(field()) : first;
-    records.push({ path, typeChange: code[0] === "T", oldMode: mode.slice(1), oldBlob, newBlob });
+    const moved = code[0] === "R" || code[0] === "C";
+    const path = moved ? pathText(field()) : first;
+    patches.set(path, { code: code[0]!, oldPath: moved ? first : undefined, oldMode: mode.slice(1),
+      oldBlob, newBlob, rawBytes: pos - start, bytes: 0 });
   }
   if (pos < output.length && output[pos++] !== NUL) throw new TailsInputError("git diff-tree: unexpected output after the change records");
+  if (rawOnly) return patches;
   const sections = parseSections(output.subarray(pos));
-  const patches = new Map<string, FilePatch>();
   let next = 0;
-  for (const record of records) {
-    const file: FilePatch = { oldMode: record.oldMode, oldBlob: record.oldBlob, bytes: 0 };
-    patches.set(record.path, file);
-    if (rawOnly) continue;
-    const none = "0".repeat(record.oldBlob.length);
-    const pairs = record.typeChange ? [[record.oldBlob, none], [none, record.newBlob]] : [[record.oldBlob, record.newBlob]];
+  for (const file of patches.values()) {
+    const none = "0".repeat(file.oldBlob.length);
+    const pairs = file.code === "T" ? [[file.oldBlob, none], [none, file.newBlob]] : [[file.oldBlob, file.newBlob]];
     const list: FileHunk[] = [];
     let binary = false;
     for (const [from, to] of pairs) {
@@ -468,37 +513,95 @@ function parsePatch(output: Buffer, rawOnly = false): Map<string, FilePatch> {
   return patches;
 }
 
-/**
- * The raw records and file patches against the first parent (or the empty tree for a root).
- * A range passes its tip for attributes. A standalone lookup uses the resolved commit.
- * Only a site recovering from patch overflow needs a second diff-tree for the parent object IDs.
- */
-export function readCommitPatch(input: string, ref: string, attributes?: AttributeSource, recoverOverflow = false): Map<string, FilePatch> {
+type ResolvedCommit = Pick<MapCommit, "sha" | "parents">;
+const RAW = ["diff-tree", "-r", "--root", "--no-commit-id", "--raw", "-z", "--no-abbrev"];
+const PATCH = ["-p", "--full-index", "--unified=3"];
+
+function resolveComparison(input: string, ref: string): { repository: string; commit: ResolvedCommit } {
   const repository = repositoryPath(input);
   const sha = resolveCommit(repository, ref);
-  const parent = storedParents(repository, sha)[0];
-  const source = attributes ?? { tip: sha };
-  const raw = ["diff-tree", "-r", "--root", "--no-commit-id", "--raw", "-z", "--no-abbrev"];
-  const comparison = [...PINS.diff, ...RENAMES, ...(parent ? [parent, sha] : [sha]), "--"];
+  return { repository, commit: { sha, parents: storedParents(repository, sha) } };
+}
+
+function comparison(repository: string, commit: ResolvedCommit, source: AttributeSource, flags: string[], bounds?: PatchBounds): Buffer {
+  const parent = commit.parents[0];
+  const revisions = parent ? [parent, commit.sha] : [commit.sha];
   try {
-    return parsePatch(git(repository, [...raw, "-p", "--full-index", "--unified=3", ...comparison], source));
+    return git(repository, [...RAW, ...flags, ...PINS.diff, ...RENAMES, ...revisions, "--"], source, bounds);
   } catch (e) {
-    if (recoverOverflow && e instanceof GitOutputTooLargeError) {
-      return parsePatch(git(repository, [...raw, ...comparison], source), true);
+    if (!(e instanceof GitBufferError) && parent && !hasCommit(repository, parent)) {
+      throw new TailsInputError(`${commit.sha}: first parent ${parent} is missing; hunks are unavailable`);
     }
-    if (e instanceof GitBufferError) throw e;
-    if (parent && !hasCommit(repository, parent)) throw new TailsInputError(`${sha}: first parent ${parent} is missing; hunks are unavailable`);
     throw e;
   }
 }
 
+/** With a mapped commit, input is its canonical repository and only diff-tree runs.
+ * A caller with a ref can still start from any directory in the checkout. */
+export function readCommitPatch(input: string, ref: string | ResolvedCommit, attributes?: AttributeSource,
+  recoverOverflow: boolean | { changes: MapChange[]; fileLimit: number } = false): Map<string, FilePatch> {
+  const { repository, commit } = typeof ref === "string" ? resolveComparison(input, ref) : { repository: input, commit: ref };
+  const source = attributes ?? { tip: commit.sha };
+  try {
+    return parsePatch(comparison(repository, commit, source, PATCH));
+  } catch (e) {
+    if (!recoverOverflow || !(e instanceof GitOutputTooLargeError)) throw e;
+    const records = parsePatch(comparison(repository, commit, source, []), true);
+    if (recoverOverflow === true) return records;
+    for (const change of recoverOverflow.changes) {
+      const record = records.get(change.path);
+      if (!record || change.binary) continue;
+      try {
+        records.set(change.path, readFilePatch(repository, commit, source, change.path, record, recoverOverflow.fileLimit));
+      } catch (fileError) {
+        if (!(fileError instanceof GitOutputTooLargeError)) throw fileError;
+      }
+    }
+    return records;
+  }
+}
+
+/** A literal directory path also selects its descendants. Escape the first byte of the leaf to
+ * force an exact glob match even when a file became a directory at the other revision. */
+function exactPathspec(path: string): Buffer {
+  const name = pathBytes(path).toString("latin1");
+  const leaf = name.lastIndexOf("/") + 1;
+  let pattern = ":(top,glob)";
+  for (let i = 0; i < name.length; i++) {
+    const byte = name[i]!;
+    if (i === leaf || "\\*?[".includes(byte)) pattern += "\\";
+    pattern += byte;
+  }
+  return Buffer.from(pattern, "latin1");
+}
+
+/** A pathspec containing both sides preserves rename/copy detection. Filtering for moved pairs
+ * excludes a copy source's own (possibly enormous) edit. Check the original object IDs as well. */
+function readFilePatch(repository: string, commit: ResolvedCommit, source: AttributeSource,
+  path: string, record: PatchRecord, limit: number): PatchRecord {
+  const paths = (record.oldPath === undefined ? [path] : [record.oldPath, path]).map(exactPathspec);
+  const filter = record.oldPath === undefined ? record.code : "RC";
+  const bounds = { paths, maxBuffer: limit + record.rawBytes + 1 + (record.code === "C" ? 4 : 0) };
+  const output = comparison(repository, commit, source, [...PATCH, "--diff-filter=" + filter], bounds);
+  const patch = parsePatch(output).get(path);
+  if (!patch || patch.oldPath !== record.oldPath || patch.oldBlob !== record.oldBlob || patch.newBlob !== record.newBlob) {
+    throw new TailsInputError(`${commit.sha}: file patch does not match the recorded change for ${path}`);
+  }
+  // With only one destination Git may call a copy a rename. Account for the two header labels.
+  if (record.code === "C" && patch.code === "R") patch.bytes -= 4;
+  return patch;
+}
+
 /** File hunks keyed by map path. A patch above 64 MiB throws GitOutputTooLargeError. */
-export function readCommitHunks(input: string, ref: string, attrTip?: string): Map<string, FileHunk[]> {
+export function readCommitHunks(input: string, ref: string | ResolvedCommit, attrTip?: string): Map<string, FileHunk[]> {
   const source = attrTip === undefined ? undefined : { tip: attrTip };
   return new Map([...readCommitPatch(input, ref, source)].map(([path, patch]) => [path, patch.hunks!]));
 }
 
-/** Read one changed file on demand. The path is a change path as map.json writes it. */
+/** A standalone lookup first reads raw identities, then only the selected file's patch. */
 export function readFileHunks(input: string, ref: string, path: string, attrTip?: string): FileHunk[] {
-  return readCommitHunks(input, ref, attrTip).get(path) ?? [];
+  const { repository, commit } = resolveComparison(input, ref);
+  const source = { tip: attrTip ?? commit.sha };
+  const record = parsePatch(comparison(repository, commit, source, []), true).get(path);
+  return record ? readFilePatch(repository, commit, source, path, record, MAX_OUTPUT).hunks! : [];
 }

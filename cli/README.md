@@ -274,6 +274,16 @@ files it changed, with their line counts. Click a file to read its diff. A remov
 file as it was before the commit. Tails shows a binary file's status but not a diff, files up to
 512 KiB and file diffs up to 1 MiB.
 
+Choose **Compare layouts** and set **From** and **To** on the commits you want to compare.
+Drag either slider, or focus it and use the arrow keys to move one commit at a time.
+The tree marks files and folders added or removed between those snapshots. A rename marks
+the old path as removed and the new path as added. Select a commit title to return to its diffs.
+
+The tree shows up to **200 file and folder rows** at once. Open a folder to see its children.
+Use **Next paths** and **Previous paths** to reach the rest. The page fetches a file's hunks when
+you select it. If the combined commit patch exceeds 64 MiB, Tails reads text patches by path
+so a small diff still opens.
+
 | Flag | What it does |
 | --- | --- |
 | `--repo <path>` | The repository to map. The default is the current folder. |
@@ -295,6 +305,18 @@ the same folder reports the active lock.
 Git reads committed attributes from the requested tip for the whole range. On Git versions without
 `--attr-source`, Tails uses an empty worktree and index and records this in `map.json`. Its optional
 `attributes` field also identifies local `info/attributes` or diff driver settings that Git applies.
+
+### Performance
+
+Run `npm run bench:map` in `cli/` with the project's Playwright Chromium installed. It builds a
+temporary repository with 50,000 files and 20,000 commits. Each of 20 runs maps 30 commits with
+a fresh CLI process, output folder and Chromium process. Timing starts at CLI spawn and ends at
+the browser's `tails:tree-ready` mark after the clickable tree has rendered. The OS file cache
+carries over between runs.
+
+On an Intel Core Ultra X7 358H with 16 logical cores and 62.3 GiB of RAM, **p50 was 504.1 ms
+and p95 was 531.1 ms** against the 3,000 ms budget. This run used Linux 7.3.6-11-omarchy x64,
+Node 22.23.4 and Git 2.56.1, with all hunk files written before the preview started.
 
 ## Other ways to run Tails
 

@@ -1,11 +1,11 @@
 // The tails map site: escaping, the hunk file layout, both size caps and how many Git processes it starts.
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { delimiter, join } from "node:path";
 import test from "node:test";
-import { GitOutputTooLargeError, readCommitHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
+import { GitOutputTooLargeError, readCommitHunks, readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
 import * as historyReader from "../src/history-map.js";
 import { DIFF_LIMIT, gitIn, hasSource, hunkPath, pathBytes, renderMapSite, SOURCE_LIMIT, sourcePath, type GitRunner, type HunkFile } from "../src/map-site.js";
 import { esc, page } from "../src/html.js";
@@ -147,7 +147,7 @@ test("a file diff above 1 MiB shows as too large with its line counts", () => {
   validateHunkFiles(big);
 });
 
-test("a commit patch above the reader's 64 MiB buffer shows its files as too large, and the rest of the map still renders", () => {
+test("a small file opens beside a real patch above 64 MiB, from both the page and the standalone reader", () => {
   const repo = repository();
   writeFileSync(join(repo, "small.txt"), "small\n");
   commit(repo, "root");
@@ -168,11 +168,42 @@ test("a commit patch above the reader's 64 MiB buffer shows its files as too lar
   const site = renderMapSite(map);
   // A binary change in that commit still shows as binary, with no line counts.
   assert.deepEqual([0, 1, 2].map((i) => { const f = hunkFile(site, huge, i); return [f.path, f.diff, f.added, f.deleted, f.hunks]; }), [
-    ["big.txt", "commit-too-large", 690_000, 0, undefined], ["logo.bin", "binary", undefined, undefined, undefined], ["small.txt", "commit-too-large", 1, 0, undefined],
+    ["big.txt", "commit-too-large", 690_000, 0, undefined], ["logo.bin", "binary", undefined, undefined, undefined], ["small.txt", "text", 1, 0, [{ oldStart: 1, oldCount: 1, newStart: 1, newCount: 2, lines: [
+      { kind: "context", text: "small", oldLine: 1, newLine: 1 }, { kind: "added", text: "changed", oldLine: null, newLine: 2 },
+    ] }]],
   ]);
+  assert.deepEqual(readFileHunks(repo, huge, "small.txt"), hunkFile(site, huge, 2).hunks);
   assert.equal(hunkFile(site, after, 0).diff, "text");
   assert.ok(site.get(sourcePath(huge, 2))!.includes(`<span>small</span>`));
   validateHunkFiles(hunkFile(site, huge, 0), hunkFile(site, huge, 1), hunkFile(site, after, 0));
+});
+
+test("a bounded copy or rename reads just its two paths when the old file became a directory", (t) => {
+  const repo = repository(), old = "source[1]", content = "shared line\n".repeat(10);
+  writeFileSync(join(repo, old), content);
+  commit(repo, "root");
+  renameSync(join(repo, old), join(repo, "dest"));
+  mkdirSync(join(repo, old));
+  for (let i = 0; i < 20; i++) writeFileSync(join(repo, old, String(i)), content);
+  commit(repo, "copies under the old path");
+  const map = readHistoryMap(repo), c = map.commits[0]!;
+  assert.ok(c.changes.some((ch) => ch.status === "copied"));
+  const source = { tip: map.head, unavailable: map.attributes?.repository === "unavailable" };
+  const expected = historyReader.readCommitPatch(map.repository, c, source);
+  const original = childProcess.execFileSync;
+  const runner = t.mock.method(childProcess, "execFileSync", (cmd: string, args: string[], options: object) => {
+    if (args.includes("-p") && args.at(-1) === "--") throw Object.assign(new Error("full patch overflow"), { code: "ENOBUFS" });
+    return Reflect.apply(original, childProcess, [cmd, args, options]);
+  });
+  syncBuiltinESMExports();
+  try {
+    const scoped = historyReader.readCommitPatch(map.repository, c, source, { changes: c.changes, fileLimit: 256 });
+    for (const [path, patch] of expected) {
+      assert.ok(patch.bytes <= 256, path);
+      assert.deepEqual(scoped.get(path)?.hunks, patch.hunks, path);
+      assert.equal(scoped.get(path)?.bytes, patch.bytes, path);
+    }
+  } finally { runner.mock.restore(); syncBuiltinESMExports(); }
 });
 
 /** A repository with three commits that change files, and one empty commit. */
@@ -197,7 +228,11 @@ test("hunks take one read per commit and source pages batch their object checks 
     const calls: string[][] = [];
     const real = gitIn(repo);
     const site = renderMapSite(map, {
-      readPatch: (sha) => { reads.push(sha); return historyReader.readCommitPatch(repo, sha, { tip: map.head }); },
+      readPatch: (sha) => {
+        reads.push(sha);
+        const c = map.commits.find((commit) => commit.sha === sha)!;
+        return historyReader.readCommitPatch(map.repository, c, { tip: map.head, unavailable: map.attributes?.repository === "unavailable" });
+      },
       git: (args, options) => { calls.push(args); return real(args, options); },
     });
     assert.deepEqual(reads, map.commits.filter((c) => c.changes.length).map((c) => c.sha), "the empty commit takes no read");
@@ -220,6 +255,7 @@ test("hunks take one read per commit and source pages batch their object checks 
   assert.equal(few.filter((line) => / diff-tree /.test(line)).length, 3, "one diff-tree per commit with changes");
   assert.equal(many.filter((line) => / diff-tree /.test(line)).length, 3);
   assert.equal(many.length, few.length, "the process count does not grow with the number of files");
+  assert.ok(many.every((line) => / diff-tree | cat-file --batch/.test(line)), "no per-commit resolution or metadata processes");
   assert.equal(many.filter((line) => /cat-file --batch(?: |$)/.test(line)).length, 1);
 });
 
@@ -277,7 +313,7 @@ test("only diff-tree patch overflow is recoverable while metadata keeps its Git 
   });
   syncBuiltinESMExports();
   try {
-    assert.throws(() => renderMapSite(map), (e: Error) =>
+    assert.throws(() => readCommitHunks(repo, map.head), (e: Error) =>
       !(e instanceof GitOutputTooLargeError) && /git cat-file printed more than 64 MiB/.test(e.message));
     for (fail of ["log", "rev-parse", "ls-tree", "config"]) {
       assert.throws(() => readHistoryMap(repo), (e: Error) =>

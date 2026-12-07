@@ -29,6 +29,11 @@ const moveText = Array.from({ length: 20 }, (_, i) => `row ${i}\n`).join("");
 write("shared/old/edited.txt", moveText);
 write("remove.txt", "a file that goes\n");
 write("logo.bin", Buffer.from([0, 1, 2, 3, 255]));
+for (let i = 0; i < 450; i++) {
+  const name = "zz-" + String(i).padStart(3, "0") + ".txt";
+  write(name, name + "\n");
+  if (i < 250) write("wide/" + name, "nested " + name + "\n");
+}
 commit("root");
 app[4] = "  for (const item of items) sum += item.price * item.count;";
 write("src/app.js", app.join("\n"));
@@ -231,5 +236,75 @@ test("empty added and deleted files describe their status", async () => {
       await page.locator(".dbody .empty").filter({ hasNotText: "Loading" }).waitFor();
       assert.equal(await page.locator(".dbody .empty").textContent(), `An empty file was ${status}.`);
     }
+  });
+});
+
+test("the layout lens compares snapshots and moves either timeline point by mouse or keyboard", async () => {
+  await withPage(async (page) => {
+    const reads = [];
+    page.on("request", (r) => { if (r.url().includes("/hunks/")) reads.push(r.url()); });
+    await page.goto(base);
+    await page.getByRole("button", { name: "Compare layouts" }).click();
+    const from = page.getByRole("slider", { name: "From commit" });
+    const to = page.getByRole("slider", { name: "To commit" });
+    await commitButton(page, "count items in the total").locator("..").getByRole("button", { name: "From", exact: true }).click();
+    await commitButton(page, "redraw the logo").locator("..").getByRole("button", { name: "To", exact: true }).press("Enter");
+    assert.match(await to.getAttribute("aria-valuetext"), /redraw the logo/);
+    assert.match(await from.getAttribute("aria-valuetext"), /count items in the total/);
+    const box = await to.boundingBox();
+    await to.click({ position: { x: box.width / 2, y: box.height / 2 } });
+    assert.match(await to.getAttribute("aria-valuetext"), /remove a file/);
+
+    const marks = () => page.locator(".ftree [data-layout]").evaluateAll((buttons) =>
+      Object.fromEntries(buttons.map(({ dataset: d }) => [d.path ?? d.dir, d.layout])));
+    const moved = {
+      "shared/new/": "added", "shared/new/edited.txt": "added", "shared/new/name.txt": "added",
+      "shared/old/": "removed", "shared/old/edited.txt": "removed", "shared/old/name.txt": "removed",
+    };
+    assert.deepEqual(await marks(), { ...moved, "remove.txt": "removed" });
+    await to.press("ArrowLeft");
+    assert.match(await to.getAttribute("aria-valuetext"), /redraw the logo/);
+    assert.deepEqual(await marks(), moved);
+    await from.press("ArrowRight");
+    assert.deepEqual(await marks(), {});
+    assert.equal(await page.locator("[data-summary]").textContent(), "No layout changes");
+
+    // Reverse the range. The transient empty file and the persistent shared folder stay unmarked.
+    await to.press("Home");
+    const reverse = Object.fromEntries(Object.entries(moved).map(([p, v]) => [p, v === "added" ? "removed" : "added"]));
+    assert.deepEqual(await marks(), reverse);
+    await from.press("End");
+    assert.equal(await page.locator('[data-path="empty.txt"][data-layout], [data-dir="shared/"][data-layout]').count(), 0);
+    assert.deepEqual(reads, []);
+    await commitButton(page, "remove a file").click();
+    assert.equal(await from.isVisible(), false);
+    await treeFile(page, "remove.txt").click();
+    await page.locator(".dl.deleted").waitFor();
+  });
+});
+
+test("tree-ready marks a clickable tree with at most 200 mounted paths across expansion and paging", async () => {
+  await withPage(async (page) => {
+    await page.goto(base);
+    await page.waitForFunction(() => performance.getEntriesByName("tails:tree-ready", "mark").length === 1);
+    const rows = page.locator("[data-tree] button.row");
+    assert.equal(await rows.count(), 200);
+    const wide = page.locator('[data-dir="wide/"]');
+    await wide.focus();
+    await wide.press("Enter");
+    assert.equal(await wide.getAttribute("aria-expanded"), "true");
+    assert.equal(await treeFile(page, "wide/zz-000.txt").isVisible(), true);
+    assert.equal(await rows.count(), 200);
+    const next = page.getByRole("button", { name: "Next paths" });
+    await next.click();
+    assert.equal(await treeFile(page, "wide/zz-249.txt").isVisible(), true);
+    while (await next.isEnabled()) {
+      await next.click();
+      assert.ok(await rows.count() <= 200);
+    }
+    assert.equal(await treeFile(page, "zz-449.txt").isVisible(), true);
+    await commitButton(page, "root").click();
+    assert.ok(await rows.count() <= 200);
+    assert.equal(await page.locator(".dchanges button").count(), 200);
   });
 });
