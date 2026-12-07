@@ -20,6 +20,7 @@
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/test/*.test.js scripts/*.test.mjs",
     "test:browser": "npm run build && node --test browser/*.test.mjs",
+    "bench:map": "npm run build && node bench/map.mjs",
     "prepack": "npm run build",
     "test:package": "node scripts/check-package.mjs"
   },

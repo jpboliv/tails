@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tails.map-hunks/1",
+  "title": "tails.map-hunks/1",
+  "description": "One first-parent file diff. The filename is hunks/<commit>/<change>.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "commit", "change", "path", "status", "binary", "diff"],
+  "properties": {
+    "schema": { "const": "tails.map-hunks/1" },
+    "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    "change": { "type": "integer", "minimum": 0 },
+    "path": { "type": "string" },
+    "oldPath": { "type": "string" },
+    "status": { "enum": ["added", "modified", "deleted", "renamed", "copied", "type-changed"] },
+    "binary": { "type": "boolean" },
+    "added": { "type": "integer", "minimum": 0 },
+    "deleted": { "type": "integer", "minimum": 0 },
+    "source": { "type": "string", "pattern": "^src/(?:[0-9a-f]{40}|[0-9a-f]{64})/[0-9]+\\.html$" },
+    "diff": { "enum": ["text", "binary", "too-large", "commit-too-large"] },
+    "hunks": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["oldStart", "oldCount", "newStart", "newCount", "lines"],
+        "properties": {
+          "oldStart": { "type": "integer", "minimum": 0 },
+          "oldCount": { "type": "integer", "minimum": 0 },
+          "newStart": { "type": "integer", "minimum": 0 },
+          "newCount": { "type": "integer", "minimum": 0 },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "text", "oldLine", "newLine"],
+              "properties": {
+                "kind": { "enum": ["context", "added", "deleted"] },
+                "text": { "type": "string" },
+                "oldLine": { "anyOf": [{ "const": null }, { "type": "integer", "minimum": 1 }] },
+                "newLine": { "anyOf": [{ "const": null }, { "type": "integer", "minimum": 1 }] },
+                "noNewline": { "type": "boolean" }
+              },
+              "allOf": [
+                { "if": { "properties": { "kind": { "const": "added" } } },
+                  "then": { "properties": { "oldLine": { "const": null } } },
+                  "else": { "properties": { "oldLine": { "type": "integer" } } } },
+                { "if": { "properties": { "kind": { "const": "deleted" } } },
+                  "then": { "properties": { "newLine": { "const": null } } },
+                  "else": { "properties": { "newLine": { "type": "integer" } } } }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    { "if": { "properties": { "binary": { "const": true } } },
+      "then": {
+        "properties": { "diff": { "const": "binary" } },
+        "not": { "anyOf": [{ "required": ["added"] }, { "required": ["deleted"] }, { "required": ["source"] }] }
+      },
+      "else": { "required": ["added", "deleted"], "properties": { "diff": { "not": { "const": "binary" } } } } },
+    { "if": { "properties": { "diff": { "const": "text" } } },
+      "then": { "required": ["hunks"] }, "else": { "not": { "required": ["hunks"] } } },
+    { "if": { "properties": { "status": { "enum": ["renamed", "copied"] } } },
+      "then": { "required": ["oldPath"] }, "else": { "not": { "required": ["oldPath"] } } },
+    { "if": { "properties": { "status": { "const": "added" } } },
+      "then": { "not": { "required": ["source"] } } }
+  ]
+}

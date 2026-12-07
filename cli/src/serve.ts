@@ -37,6 +37,15 @@ export function serve(dir: string, port: number, host = "127.0.0.1"): Promise<Se
   if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new TailsInputError(`${dir}: not a directory`);
   const root = realpathSync(dir);
   const server = createServer((req, res) => {
+    const address = `127.0.0.1:${req.socket.localPort}`;
+    const origin = `http://${address}`;
+    const headers = req.headersDistinct;
+    if (headers.host?.length !== 1 || headers.host[0] !== address ||
+        (headers.origin && (headers.origin.length !== 1 || headers.origin[0] !== origin))) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" })
+        .end(`Open the printed address: ${origin}/\n`);
+      return;
+    }
     const file = req.method === "GET" || req.method === "HEAD" ? resolveRequest(root, req.url ?? "/") : null;
     if (!file) {
       res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end("Not found\n");

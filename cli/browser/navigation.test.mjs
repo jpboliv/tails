@@ -1,7 +1,9 @@
 // Exercise the generated report in a real browser: layout and native anchor scrolling matter.
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright";
 import { DEFAULT_CONFIG } from "../dist/src/config.js";
@@ -34,9 +36,10 @@ Notes for the agent.
 ${"An explanatory paragraph.\n\n".repeat(25)}
 ` }]);
 
-let browser, server, base;
+let browser, server, base, temp;
 before(async () => {
-  browser = await chromium.launch();
+  temp = mkdtempSync(join(tmpdir(), "tails-nav-browser-"));
+  browser = await chromium.launch({ env: { ...process.env, TMPDIR: temp } });
   server = createServer((req, res) => {
     const html = pages.get(new URL(req.url, "http://localhost").pathname);
     res.writeHead(html ? 200 : 404, { "content-type": "text/html; charset=utf-8" }).end(html ?? "Not found");
@@ -45,8 +48,12 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(async () => {
-  await browser?.close();
-  if (server) await new Promise((resolve) => server.close(resolve));
+  try {
+    await browser?.close();
+  } finally {
+    try { if (server) await new Promise((resolve) => server.close(resolve)); }
+    finally { if (temp) rmSync(temp, { recursive: true, force: true }); }
+  }
 });
 
 const tdd = "/flags/tdds/FF-2-feature-flags.html";

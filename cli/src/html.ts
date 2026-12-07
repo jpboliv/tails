@@ -39,6 +39,9 @@ export interface PageOptions {
   readonly aside?: string;
   /** The Overview, Findings and Documents landing pages. */
   readonly workspace?: boolean;
+  /** Trusted navigation markup and CSS supplied by the page renderer. */
+  readonly navigation?: string;
+  readonly extraStyles?: string;
 }
 
 /** The Tails brand mark, Twin Tumble v2 at rest. */
@@ -53,6 +56,7 @@ export function page(o: PageOptions): string {
   const crumbs = o.crumbs?.length
     ? `<nav class="crumbs" aria-label="Breadcrumb"><ol>${o.crumbs.map((c) => `<li>${c.href ? `<a href="${rel(o.path, c.href)}">${esc(c.label)}</a>` : `<span aria-current="page">${esc(c.label)}</span>`}</li>`).join("")}</ol></nav>`
     : "";
+  const navigation = o.navigation ?? `<nav class="primary" aria-label="Report">${link("index.html", "Overview", "overview")}${link("drift.html", "Findings", "findings")}${link("docs.html", "Documents", "docs")}</nav>`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -61,13 +65,13 @@ export function page(o: PageOptions): string {
 <meta name="color-scheme" content="light dark">
 <title>${esc(o.title)} · tails</title>
 <script>${HEAD_JS}</script>
-<style>${CSS}${WORKSPACE_CSS}</style>
+<style>${CSS}${WORKSPACE_CSS}${o.extraStyles ?? ""}</style>
 </head>
 <body${o.workspace ? ' class="workspace"' : ""}>
 <a class="skip" href="#main">Skip to content</a>
 <header class="appbar">
 <a class="brand" href="${rel(o.path, "index.html")}">${MARK}<span>tails</span></a>
-<nav class="primary" aria-label="Report">${link("index.html", "Overview", "overview")}${link("drift.html", "Findings", "findings")}${link("docs.html", "Documents", "docs")}</nav>
+${navigation}
 <span class="spacer"></span>
 <span class="source" title="What this report was read from">${o.source}</span>
 <button class="theme" type="button" hidden data-theme-toggle aria-label="Colour theme: follows the system">Auto</button>

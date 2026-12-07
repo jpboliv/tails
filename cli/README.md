@@ -256,6 +256,82 @@ clause. It does not read the rejected options of a decision. It does not read TD
 real TDD, every match against a record was a file path, a product name or another sense of the
 word.
 
+## See what changed
+
+`tails map` runs on Linux and macOS. It shows the recent history of any Git repository, with or without spec documents.
+
+```sh
+tails map --repo path/to/project
+```
+
+Tails reads the last 30 commits of the current branch, following first parents. It writes
+`map.json` and a `site/` folder next to it, serves the site at `http://127.0.0.1:4173` and opens
+your browser. Tails tries up to 20 consecutive ports starting at the requested port and stops at
+65535. If all are busy, choose another starting port with `--port`. Press Ctrl+C to stop it.
+The preview serves only `http://127.0.0.1:<port>/`. When forwarding a port, forward the same
+port number and open the printed address at `127.0.0.1`.
+
+The page lists the commits, newest first, beside the folder tree. Click a commit to highlight the
+files it changed, with their line counts. Click a file to read its diff. A removed line links to the
+file as it was before the commit. Tails shows a binary file's status but not a diff, files up to
+512 KiB and file diffs up to 1 MiB.
+
+Choose **Compare layouts** and set **From** and **To** on the commits you want to compare.
+Drag either slider, or focus it and use the arrow keys to move one commit at a time.
+The earliest point shows the layout before the oldest mapped commit when its parent is available
+or the commit is a root.
+The tree marks files and folders added or removed between those snapshots. A rename marks
+the old path as removed and the new path as added. Select a commit title to return to its diffs.
+
+The tree shows up to **200 file and folder rows** at once. Open a folder to see its children.
+Use **Next paths** and **Previous paths** to reach the rest. The page fetches a file's hunks when
+you select it. If the combined commit patch exceeds 64 MiB, Tails reads text patches by path
+so a small diff still opens.
+
+| Flag | What it does |
+| --- | --- |
+| `--repo <path>` | The repository to map. The default is the current folder. |
+| `--ref <ref>` | Start at this branch, tag or commit instead of `HEAD`. |
+| `--limit <n>` | How many commits to read, from 1 to 1000. The default is 30. |
+| `--out <dir>` | Where to write `map.json` and `site/`. Choose a folder outside the repository that does not contain the checkout. |
+| `--home <dir>` | The Tails folder. Without `--out`, the map goes to `<Tails folder>/maps/<repo folder>-<hash>/`. |
+| `--port <n>` | The first port to try. The default is 4173. |
+| `--no-open` | Serve the site without opening a browser. |
+| `--no-serve` | Only write the files, and print the paths of `map.json` and `site/index.html`. |
+
+Tails never writes to the repository. To read a map written with `--no-serve` later, run
+`tails serve <dir>/site`, because browsers do not let a page read files from disk.
+
+A rerun replaces a Tails map document and a site carrying the `.tails-map-site` marker.
+If an earlier `tails map` wrote a site without this marker, delete that site folder and run again.
+For any other unmarked site, pass `--out <another folder>`. Tails creates its home, maps and
+output folders with mode 0700. If publication is interrupted, run the same command again.
+On Linux, Tails checks the recorded boot ID, PID namespace and process start time before
+reclaiming a lock or staging folder. On macOS, the recorded host must match and the PID must
+have exited. If Tails cannot verify the owner, its diagnostic names the lock or recovery
+record. Follow the deletion instructions only after all other `tails map` runs have finished.
+
+The `tails.map/1` format is frozen once this branch merges. Tails checks the known fields when
+replacing a map and accepts unknown optional fields.
+
+Git reads committed attributes from the requested tip for the whole range. On Git versions without
+`--attr-source`, Tails uses an empty worktree and index and records this in `map.json`. Its optional
+`attributes` field also identifies local `info/attributes` or diff driver settings that Git applies.
+
+### Performance
+
+Run `npm run bench:map` in `cli/` with the project's Playwright Chromium installed. It builds a
+temporary repository with 50,000 files and 20,000 commits. Each of 20 runs maps 30 commits with
+a fresh CLI process, output folder and Chromium process. Timing starts at CLI spawn and ends at
+the browser's `tails:tree-ready` mark after the clickable tree has rendered. The OS file cache
+carries over between runs. Set `TAILS_BENCH_DIR` to an existing folder on disk to put the fixture
+and outputs there.
+
+On an Intel Core Ultra X7 358H with 16 logical cores and 62.3 GiB of RAM, **p50 was 504.1 ms
+and p95 was 531.1 ms** against the 3,000 ms budget. This run used Linux 7.3.6-11-omarchy x64,
+Node 22.23.4 and Git 2.56.1. The fixture and outputs were on tmpfs, with all hunk files written
+before the preview started. On disk with the page cache evicted, p50 was 639 ms and the maximum was 670 ms.
+
 ## Other ways to run Tails
 
 `tails feature` is the main way to use Tails. These commands work on a git checkout instead.
@@ -374,7 +450,8 @@ CI runs both checks on Linux with Node.js 20, 22 and 24, and on macOS with Node.
 
 To check document navigation in Chromium, run `npx playwright install chromium` once, then
 `npm run test:browser`. These browser tests cover section highlighting, scrolling, history,
-folded notes, mobile contents and switching between rendered documents and source lines.
+folded notes, mobile contents and switching between rendered documents and source lines. They
+also follow `tails map` from a commit to a hunk and on to the earlier version of the file.
 CI also runs these tests on Linux.
 
 Release Please prepares version and changelog PRs. Merging a release PR runs the test matrix,

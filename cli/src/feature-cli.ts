@@ -1,5 +1,4 @@
 // `tails feature`: list features, create one from links, or read one and open its report.
-import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -28,7 +27,7 @@ import {
 } from "./feature.js";
 import { buildIndex } from "./indexer.js";
 import { TailsInputError } from "./model.js";
-import { serve } from "./serve.js";
+import { serveAndOpen } from "./serve-open.js";
 import { renderSite } from "./site.js";
 import { toJson } from "./util.js";
 
@@ -138,33 +137,6 @@ async function newFeature(o: FeatureOptions): Promise<string> {
   return slug;
 }
 
-function openBrowser(url: string): void {
-  const [cmd, args] = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
-  try {
-    spawn(cmd as string, args as string[], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
-  } catch {
-    // The address is printed; opening a browser is a convenience.
-  }
-}
-
-/** Serves the report, moving to the next port when one is taken. */
-async function serveReport(dir: string, port: number, open: boolean): Promise<void> {
-  const last = Math.min(port + 19, 65535);
-  for (let p = port; p <= last; p++) {
-    try {
-      const server = await serve(join(dir, "site"), p);
-      const address = server.address();
-      const url = `http://127.0.0.1:${typeof address === "object" && address ? address.port : p}/`;
-      console.log(`tails feature: open ${url} (Ctrl+C to stop)`);
-      if (open) openBrowser(url);
-      return;
-    } catch (e) {
-      if ((e as { code?: string }).code !== "EADDRINUSE") throw e;
-    }
-  }
-  throw new TailsInputError(`ports ${port} to ${last} are all in use; pass --port`);
-}
-
 export async function featureCommand(args: readonly string[], o: FeatureOptions, github: GitHub = githubCli): Promise<number> {
   const [sub, ...more] = args;
   if (more.length) throw new TailsInputError(`tails feature takes one name, got: ${args.join(" ")}`);
@@ -184,6 +156,6 @@ export async function featureCommand(args: readonly string[], o: FeatureOptions,
   console.log(`tails feature: reading ${slug}…`);
   const r = renderFeature(o.home, slug, github, readAtLabel(new Date()));
   console.log(`tails feature: ${r.docs} documents, ${r.ids} IDs, ${r.open} open findings (${r.failing} failing). Report in ${r.dir}`);
-  if (o.serve) await serveReport(r.dir, o.port, o.open);
+  if (o.serve) await serveAndOpen(join(r.dir, "site"), o.port, o.open, "tails feature");
   return 0;
 }

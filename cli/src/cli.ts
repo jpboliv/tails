@@ -17,6 +17,7 @@ import { renderSite } from "./site.js";
 import { skillsCommand } from "./skills.js";
 import { featureCommand } from "./feature-cli.js";
 import { featureHome } from "./feature.js";
+import { mapCommand } from "./map-cli.js";
 import { toJson } from "./util.js";
 
 const USAGE = `tails: requirement tracking, spec reports and project skills
@@ -26,6 +27,10 @@ const USAGE = `tails: requirement tracking, spec reports and project skills
   tails drift  --repo <path> [--ref <ref>]... [--out <dir>] [--extra <tails.drift/1 file>]... [--strict]
   tails site   --repo <path> [--ref <ref>]... [--out site/]
   tails review --repo <path> --base <ref> --head <ref> [--with <ref>]... [--out review.md]
+  tails map    [--repo <path>] [--ref <ref>] [--limit 30] [--out <dir>] [--home <dir>]   write map.json and site/
+               [--port 4173] [--no-open] [--no-serve]        then serve the site at http://127.0.0.1:<port>/
+    Without --out, map.json goes to <Tails home>/maps/<repo folder>-<hash>/. Tails home is --home,
+    then $TAILS_HOME, then ~/tails-documentation. site/ goes next to map.json.
   tails serve  [<dir>] [--port 4173]                          preview a site at http://127.0.0.1:<port>/
   tails skills list|show|init|prepare [<role>] --repo <path>   select and customize agent skills
     prepare needs --task <request> [--out <new directory>]; roles: spec-review, pr-review, conformance
@@ -107,6 +112,7 @@ export function main(argv: readonly string[]): number | Promise<number> {
       port: { type: "string", default: "4173" },
       task: { type: "string" },
       home: { type: "string" },
+      limit: { type: "string" },
       name: { type: "string" },
       prd: { type: "string", multiple: true },
       tdd: { type: "string", multiple: true },
@@ -130,6 +136,7 @@ export function main(argv: readonly string[]): number | Promise<number> {
     serve: ["port"],
     skills: ["repo", "out", "task"],
     feature: ["home", "name", "prd", "tdd", "tests", "linear", "pr", "no-open", "no-serve", "port"],
+    map: ["repo", "ref", "limit", "out", "home", "port", "no-open", "no-serve"],
   };
   for (const token of tokens) {
     if (token.kind === "option" && flags[command] && !flags[command]!.includes(token.name)) {
@@ -138,6 +145,16 @@ export function main(argv: readonly string[]): number | Promise<number> {
   }
 
   switch (command) {
+    case "map": {
+      if ((values.ref?.length ?? 0) > 1) throw new TailsInputError("tails map accepts only one --ref");
+      const port = Number(values.port);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw new TailsInputError(`--port must be a port number, got "${values.port}"`);
+      // With --no-serve it finishes at once; otherwise it serves the site and is async, like tails feature.
+      return mapCommand(root, {
+        ref: values.ref?.[0], limit: values.limit, out: values.out, home: featureHome(values.home),
+        port, open: !values["no-open"], serve: !values["no-serve"],
+      });
+    }
     case "feature": {
       const port = Number(values.port);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new TailsInputError(`--port must be a port number, got "${values.port}"`);
@@ -231,7 +248,7 @@ function failed(e: unknown): number {
   return 2;
 }
 
-/** Most commands finish at once; `tails feature` may ask questions and keep serving, so it is async. */
+/** Most commands finish at once; `tails feature` may ask questions and keep serving, and `tails map` may serve, so they can be async. */
 export function run(argv: readonly string[]): number | Promise<number> {
   try {
     const r = main(argv);
