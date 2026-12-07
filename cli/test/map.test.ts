@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { basename, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
+import type { HunkFile } from "../src/map-site.js";
 import { cli, git, read, tmp } from "./helpers.js";
 import { assertMatchesGit, commit, history, repository } from "./map-helpers.js";
 
 test("map works without specs and matches diff-tree status and numstat for every first-parent commit", () => {
   const { repo, root, merged } = history();
   const out = tmp();
-  const result = cli("map", "--repo", repo, "--out", out);
+  const result = cli("map", "--repo", repo, "--out", out, "--no-serve");
   assert.equal(result.code, 0, result.stderr);
-  assert.equal(result.stdout, join(out, "map.json"));
+  assert.equal(result.stdout, `${join(out, "map.json")}\n${join(out, "site", "index.html")}`);
   const map = JSON.parse(read(join(out, "map.json"))) as HistoryMap;
   assert.equal(map.schema, "tails.map/1");
   assert.equal(map.head, merged);
@@ -62,7 +66,7 @@ test("map works without specs and matches diff-tree status and numstat for every
 test("limit and ref select a bounded range while the tree includes unchanged files", () => {
   const { repo, modified, root } = history();
   const out = tmp();
-  const result = cli("map", "--repo", repo, "--ref", modified, "--limit", "1", "--out", out);
+  const result = cli("map", "--repo", repo, "--ref", modified, "--limit", "1", "--out", out, "--no-serve");
   assert.equal(result.code, 0, result.stderr);
   const map = JSON.parse(read(join(out, "map.json"))) as HistoryMap;
   assert.equal(map.head, modified);
@@ -196,7 +200,7 @@ test("invalid inputs name the input and exit 2; map rejects other commands' flag
     ...["0", "1001", "1.5", "1e2", "-1", "NaN", ""].map((n) => [["--repo", repo, `--limit=${n}`], `"${n}"`]),
     // F1: a separate "-1" never reaches Tails; strict parseArgs rejects it and names --limit.
     [["--repo", repo, "--limit", "-1"], "--limit"],
-    [["--repo", repo, "--strict"], "--strict"], [["--repo", repo, "--no-open"], "--no-open"],
+    [["--repo", repo, "--strict"], "--strict"],
     [["--repo", repo, "--ref", "HEAD", "--ref", "main"], "one --ref"],
   ] as [string[], string][]) {
     const result = cli("map", ...args);
@@ -217,15 +221,15 @@ test("home precedence, canonical repo hashing and output safety leave the reposi
   process.env.TAILS_HOME = envHome;
   try {
     const leaf = `${basename(repo)}-${createHash("sha256").update(repo).digest("hex").slice(0, 8)}`;
-    const explicit = cli("map", "--repo", repo, "--home", home);
+    const explicit = cli("map", "--repo", repo, "--home", home, "--no-serve");
     assert.equal(explicit.code, 0, explicit.stderr);
-    assert.equal(explicit.stdout, join(home, "maps", leaf, "map.json"));
+    assert.equal(explicit.stdout, `${join(home, "maps", leaf, "map.json")}\n${join(home, "maps", leaf, "site", "index.html")}`);
     assert.ok(!existsSync(join(envHome, "maps")));
-    const fromEnv = cli("map", "--repo", repo);
+    const fromEnv = cli("map", "--repo", repo, "--no-serve");
     assert.equal(fromEnv.code, 0, fromEnv.stderr);
-    assert.equal(fromEnv.stdout, join(envHome, "maps", leaf, "map.json"));
+    assert.equal(fromEnv.stdout, `${join(envHome, "maps", leaf, "map.json")}\n${join(envHome, "maps", leaf, "site", "index.html")}`);
     const alias = join(tmp(), "alias"); symlinkSync(repo, alias);
-    assert.equal(cli("map", "--repo", alias, "--home", home).stdout, explicit.stdout);
+    assert.equal(cli("map", "--repo", alias, "--home", home, "--no-serve").stdout, explicit.stdout);
     const unsafe = [join(repo, "new", "output"), join(alias, "new", "output")];
     const linkedOut = tmp(); symlinkSync(join(repo, "file"), join(linkedOut, "map.json"));
     unsafe.push(linkedOut);
@@ -257,10 +261,10 @@ test("F3: a dangling symlink or a hard link planted at map.json never leads a wr
   }
   // A hard link to a tracked file: the map replaces the link and leaves the file alone.
   const linked = tmp(); linkSync(join(repo, "file"), join(linked, "map.json"));
-  const result = cli("map", "--repo", repo, "--out", linked);
+  const result = cli("map", "--repo", repo, "--out", linked, "--no-serve");
   assert.equal(result.code, 0, result.stderr);
   assert.equal((JSON.parse(read(join(linked, "map.json"))) as HistoryMap).schema, "tails.map/1");
-  assert.deepEqual(readdirSync(linked), ["map.json"]);
+  assert.deepEqual(readdirSync(linked), ["map.json", "site"]);
   assert.equal(statSync(join(repo, "file")).nlink, 1);
   assert.equal(read(join(repo, "file")), "ok\n");
   assert.ok(!existsSync(join(repo, "planted.json")));
@@ -282,6 +286,85 @@ test("F9: a dangling --out symlink, an unusable --out and an empty repository gi
   const none = cli("map", "--repo", empty, "--out", tmp());
   assert.equal(none.code, 2);
   assert.equal(none.stderr, `tails: ${empty}: no commits yet on branch "main"; there is no history to map`);
+});
+
+test("F3: a link planted at site/ or inside an old site never leads a write into the repository", () => {
+  const repo = repository();
+  writeFileSync(join(repo, "file"), "ok\n"); commit(repo, "root");
+  writeFileSync(join(repo, "file"), "ok\nmore\n"); commit(repo, "edit");
+  // A link at site/ into the repository: refused before anything is written.
+  const intoRepo = tmp(); symlinkSync(repo, join(intoRepo, "site"));
+  const refused = cli("map", "--repo", repo, "--out", intoRepo, "--no-serve");
+  assert.equal(refused.code, 2);
+  assert.match(refused.stderr, /\/site: map output must be outside repository/);
+  assert.deepEqual(readdirSync(intoRepo), ["site"]);
+  // A link at site/ to a folder outside: the link is replaced and the folder is left alone.
+  const elsewhere = tmp(); writeFileSync(join(elsewhere, "keep.txt"), "keep\n");
+  const linked = tmp(); symlinkSync(elsewhere, join(linked, "site"));
+  assert.equal(cli("map", "--repo", repo, "--out", linked, "--no-serve").code, 0);
+  assert.ok(lstatSync(join(linked, "site")).isDirectory());
+  assert.deepEqual(readdirSync(elsewhere), ["keep.txt"]);
+  // Links inside an old site go with it, unfollowed, and nothing stale stays.
+  const old = tmp(); mkdirSync(join(old, "site", "hunks"), { recursive: true });
+  symlinkSync(join(repo, "file"), join(old, "site", "index.html"));
+  linkSync(join(repo, "file"), join(old, "site", "hunks", "stale.json"));
+  symlinkSync(repo, join(old, "site", "src"));
+  assert.equal(cli("map", "--repo", repo, "--out", old, "--no-serve").code, 0);
+  assert.ok(lstatSync(join(old, "site", "index.html")).isFile());
+  assert.ok(lstatSync(join(old, "site", "src")).isDirectory());
+  assert.ok(!existsSync(join(old, "site", "hunks", "stale.json")));
+  assert.deepEqual(readdirSync(old), ["map.json", "site"]);
+  assert.equal(read(join(repo, "file")), "ok\nmore\n");
+  assert.equal(statSync(join(repo, "file")).nlink, 1);
+  assert.equal(git(repo, "status", "--porcelain"), "");
+});
+
+test("tails map accepts --port, --no-open and --no-serve, and names a bad --port", () => {
+  const repo = repository();
+  writeFileSync(join(repo, "file"), "ok\n"); commit(repo, "root");
+  const out = tmp();
+  const result = cli("map", "--repo", repo, "--out", out, "--port", "4999", "--no-open", "--no-serve");
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, `${join(out, "map.json")}\n${join(out, "site", "index.html")}`);
+  assert.deepEqual(readdirSync(join(out, "site")).sort(), ["hunks", "index.html"]);
+  for (const port of ["http", "-1", "65536", "1.5"]) {
+    const bad = cli("map", "--repo", repo, "--out", out, "--no-serve", `--port=${port}`);
+    assert.equal(bad.code, 2);
+    assert.equal(bad.stderr, `tails: --port must be a port number, got "${port}"`);
+  }
+});
+
+test("without --no-serve, tails map serves the site on 127.0.0.1, on the next port when one is taken", { timeout: 60_000 }, async () => {
+  const repo = repository();
+  writeFileSync(join(repo, "file"), "one\n"); commit(repo, "root");
+  writeFileSync(join(repo, "file"), "two\n"); const sha = commit(repo, "edit");
+  const out = tmp();
+  const taken = createServer();
+  await new Promise<void>((ok) => taken.listen(0, "127.0.0.1", ok));
+  const port = (taken.address() as AddressInfo).port;
+  // A real process, so the server it leaves running ends with it. --no-open keeps the browser closed.
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "map", "--repo", repo, "--out", out, "--no-open", "--port", String(port)], { stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    const lines = await new Promise<string[]>((ok, fail) => {
+      let stdout = "", stderr = "";
+      child.stdout.on("data", (d: Buffer) => { stdout += d; if (/\(Ctrl\+C to stop\)\n/.test(stdout)) ok(stdout.trim().split("\n")); });
+      child.stderr.on("data", (d: Buffer) => (stderr += d));
+      child.on("exit", (code) => fail(new Error(`tails map exited with ${code}: ${stderr}`)));
+    });
+    assert.deepEqual(lines.slice(0, 2), [join(out, "map.json"), join(out, "site", "index.html")]);
+    const address = /^tails map: open (http:\/\/127\.0\.0\.1:(\d+)\/) \(Ctrl\+C to stop\)$/.exec(lines[2] ?? "");
+    assert.ok(address, lines.join("\n"));
+    assert.ok(Number(address[2]) > port && Number(address[2]) <= port + 19, `port ${port} is taken, so tails map moves on`);
+    const index = await fetch(address[1]!);
+    assert.equal(index.status, 200);
+    assert.match(await index.text(), /<title>Map of /);
+    const hunk = (await (await fetch(`${address[1]}hunks/${sha}/0.json`)).json()) as HunkFile;
+    assert.deepEqual([hunk.path, hunk.diff, hunk.source], ["file", "text", `src/${sha}/0.html`]);
+    assert.equal((await fetch(`${address[1]}${hunk.source}`)).status, 200);
+  } finally {
+    child.kill();
+    await new Promise<void>((ok) => taken.close(() => ok()));
+  }
 });
 
 test("defaults cap at 30 commits and restored paths are present at head", () => {
@@ -350,7 +433,7 @@ function check(value: unknown, schema: Schema): void {
 test("map.json documents every key and satisfies its schema, including binary and shallow records", () => {
   const { repo } = history();
   const out = tmp();
-  assert.equal(cli("map", "--repo", repo, "--out", out).code, 0);
+  assert.equal(cli("map", "--repo", repo, "--out", out, "--no-serve").code, 0);
   const schema = JSON.parse(read(new URL("../../schemas/tails.map-1.schema.json", import.meta.url).pathname)) as Schema;
   const map = JSON.parse(read(join(out, "map.json"))) as HistoryMap;
   validate(map, schema);

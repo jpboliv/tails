@@ -59,11 +59,16 @@ const PINS = {
 };
 /** Rename and copy detection, the same for the map and its hunks. */
 const RENAMES = ["-M", "-C"];
+/** The most output Tails reads from one Git process. */
+const MAX_OUTPUT = 64 << 20;
+
+/** Git printed more than MAX_OUTPUT, such as the patch of a very large commit. */
+export class GitOutputTooLargeError extends TailsInputError {}
 
 /** Run Git with the pins. Output stays bytes, because paths need not be UTF-8 (F6). */
 function run(root: string, args: string[]): Buffer {
   return execFileSync("git", [...PINS.config, "--literal-pathspecs", "-C", root, ...args], {
-    stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20,
+    stdio: ["ignore", "pipe", "pipe"], maxBuffer: MAX_OUTPUT,
     // Partial clones must not fetch objects as a side effect of reading a map.
     env: { ...process.env, ...PINS.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
   });
@@ -73,6 +78,7 @@ function git(root: string, args: string[]): Buffer {
   try {
     return run(root, args);
   } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOBUFS") throw new GitOutputTooLargeError(`${root}: git ${args[0]} printed more than ${MAX_OUTPUT >> 20} MiB, the most tails map reads at once`);
     const stderr = (e as { stderr?: Buffer }).stderr?.toString("utf8").trim() || String(e);
     throw new TailsInputError(`${root}: ${missingObjects(root, stderr) ?? `git ${args[0]} failed: ${stderr}`}`);
   }
@@ -384,7 +390,8 @@ function parsePatch(output: Buffer): Map<string, FileHunk[]> {
 /**
  * F5: the hunks of every change in one commit, against its first parent (or the empty tree for a
  * root), from one Git process. Keys are change paths as map.json writes them. A binary change, a
- * mode change and an exact rename or copy have no hunks.
+ * mode change and an exact rename or copy have no hunks. A patch above 64 MiB throws
+ * GitOutputTooLargeError.
  */
 export function readCommitHunks(input: string, ref: string): Map<string, FileHunk[]> {
   const repository = repositoryPath(input);

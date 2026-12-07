@@ -97,7 +97,7 @@ test("F4: a hostile Git configuration changes neither map.json nor the hunks", (
   const hostile = { ...empty, ...hostileConfig(orderFile), GIT_DIFF_OPTS: "--unified=0" };
   const run = (vars: Record<string, string | undefined>) => withEnv(vars, () => {
     const out = tmp();
-    const result = cli("map", "--repo", repo, "--out", out);
+    const result = cli("map", "--repo", repo, "--out", out, "--no-serve");
     assert.equal(result.code, 0, result.stderr);
     const map = read(join(out, "map.json"));
     const commits = (JSON.parse(map) as HistoryMap).commits;

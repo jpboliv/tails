@@ -256,6 +256,37 @@ clause. It does not read the rejected options of a decision. It does not read TD
 real TDD, every match against a record was a file path, a product name or another sense of the
 word.
 
+## See what changed
+
+`tails map` shows the recent history of any git repository, with or without spec documents:
+
+```sh
+tails map --repo path/to/project
+```
+
+Tails reads the last 30 commits of the current branch, following first parents. It writes
+`map.json` and a `site/` folder next to it, serves the site at `http://127.0.0.1:4173` and opens
+your browser. If that port is busy, Tails takes the next free one. Press Ctrl+C to stop it.
+
+The page lists the commits, newest first, beside the folder tree. Click a commit to highlight the
+files it changed, with their line counts. Click a file to read its diff. A removed line links to the
+file as it was before the commit. Tails shows a binary file's status but not a diff, files up to
+512 KiB and file diffs up to 1 MiB.
+
+| Flag | What it does |
+| --- | --- |
+| `--repo <path>` | The repository to map. The default is the current folder. |
+| `--ref <ref>` | Start at this branch, tag or commit instead of `HEAD`. |
+| `--limit <n>` | How many commits to read, from 1 to 1000. The default is 30. |
+| `--out <dir>` | Where to write `map.json` and `site/`. It must be outside the repository. |
+| `--home <dir>` | The Tails folder. Without `--out`, the map goes to `<Tails folder>/maps/<repo folder>-<hash>/`. |
+| `--port <n>` | The first port to try. The default is 4173. |
+| `--no-open` | Serve the site without opening a browser. |
+| `--no-serve` | Only write the files, and print the paths of `map.json` and `site/index.html`. |
+
+Tails never writes to the repository. To read a map written with `--no-serve` later, run
+`tails serve <dir>/site`, because browsers do not let a page read files from disk.
+
 ## Other ways to run Tails
 
 `tails feature` is the main way to use Tails. These commands work on a git checkout instead.
@@ -374,7 +405,8 @@ CI runs both checks on Linux with Node.js 20, 22 and 24, and on macOS with Node.
 
 To check document navigation in Chromium, run `npx playwright install chromium` once, then
 `npm run test:browser`. These browser tests cover section highlighting, scrolling, history,
-folded notes, mobile contents and switching between rendered documents and source lines.
+folded notes, mobile contents and switching between rendered documents and source lines. They
+also follow `tails map` from a commit to a hunk and on to the earlier version of the file.
 CI also runs these tests on Linux.
 
 Release Please prepares version and changelog PRs. Merging a release PR runs the test matrix,
