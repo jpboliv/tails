@@ -16,55 +16,59 @@ const git = (...args) => execFileSync("git", ["-C", repo, "-c", "user.name=tails
 const write = (path, content) => { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), content); };
 const commit = (subject) => { git("add", "-A"); git("commit", "-q", "-m", subject); return git("rev-parse", "HEAD"); };
 
-// A repository with code and no specs.
-mkdirSync(repo);
-git("init", "-q", "-b", "main");
 const app = ["import { format } from './util/format.js';", "", "export function total(items) {", "  let sum = 0;", "  for (const item of items) sum += item.price;", "  return format(sum);", "}", ""];
 const removedLine = app[4];
-write("src/app.js", app.join("\n"));
-write("src/util/format.js", "export const format = (n) => n.toFixed(2);\n");
-write("docs/guide.md", "# Guide\n\nRead me.\n");
-write("shared/old/name.txt", "a file that moves\n");
-const moveText = Array.from({ length: 20 }, (_, i) => `row ${i}\n`).join("");
-write("shared/old/edited.txt", moveText);
-write("remove.txt", "a file that goes\n");
-write("logo.bin", Buffer.from([0, 1, 2, 3, 255]));
-for (let i = 0; i < 450; i++) {
-  const name = "zz-" + String(i).padStart(3, "0") + ".txt";
-  write(name, name + "\n");
-  if (i < 250) write("wide/" + name, "nested " + name + "\n");
-}
-commit("root");
-app[4] = "  for (const item of items) sum += item.price * item.count;";
-write("src/app.js", app.join("\n"));
-write("src/util/format.js", "export const format = (n) => n.toFixed(2);\nexport const cents = (n) => Math.round(n * 100);\n");
-const edit = commit("count items in the total");
-mkdirSync(join(repo, "shared", "new"));
-git("mv", "shared/old/name.txt", "shared/new/name.txt");
-git("mv", "shared/old/edited.txt", "shared/new/edited.txt");
-write("shared/new/edited.txt", moveText.replace("row 7", "updated row"));
-commit("move the name file");
-write("logo.bin", Buffer.from([0, 1, 2, 4, 255, 254]));
-commit("redraw the logo");
-unlinkSync(join(repo, "remove.txt"));
-commit("remove a file");
-write("empty.txt", "");
-commit("add an empty file");
-unlinkSync(join(repo, "empty.txt")); commit("delete an empty file");
-write("café/plain.txt", "plain\n");
-git("add", "café/plain.txt");
-const oddBlob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], { input: "odd\n" }).toString().trim();
-execFileSync("git", ["-C", repo, "update-index", "-z", "--index-info"], { input: Buffer.concat([
-  Buffer.from(`100644 blob ${oddBlob}\tcafé/`), Buffer.from([255]), Buffer.from(".txt\0"),
-]) });
-git("commit", "-q", "-m", "add two siblings");
 const markup = "<img src=x onerror=alert(1)>.txt";
-write(markup, "<script>alert(2)</script>\n");
 const subject = "<script>alert(3)</script> markup in a subject";
-commit(subject);
+let root, edit;
+
+function buildRepository() {
+  mkdirSync(repo);
+  git("init", "-q", "-b", "main");
+  write("src/app.js", app.join("\n"));
+  write("src/util/format.js", "export const format = (n) => n.toFixed(2);\n");
+  write("docs/guide.md", "# Guide\n\nRead me.\n");
+  write("shared/old/name.txt", "a file that moves\n");
+  const moveText = Array.from({ length: 20 }, (_, i) => `row ${i}\n`).join("");
+  write("shared/old/edited.txt", moveText);
+  write("remove.txt", "a file that goes\n");
+  write("logo.bin", Buffer.from([0, 1, 2, 3, 255]));
+  for (let i = 0; i < 450; i++) {
+    const name = "zz-" + String(i).padStart(3, "0") + ".txt";
+    write(name, name + "\n");
+    if (i < 250) write("wide/" + name, "nested " + name + "\n");
+  }
+  root = commit("root");
+  app[4] = "  for (const item of items) sum += item.price * item.count;";
+  write("src/app.js", app.join("\n"));
+  write("src/util/format.js", "export const format = (n) => n.toFixed(2);\nexport const cents = (n) => Math.round(n * 100);\n");
+  edit = commit("count items in the total");
+  mkdirSync(join(repo, "shared", "new"));
+  git("mv", "shared/old/name.txt", "shared/new/name.txt");
+  git("mv", "shared/old/edited.txt", "shared/new/edited.txt");
+  write("shared/new/edited.txt", moveText.replace("row 7", "updated row"));
+  commit("move the name file");
+  write("logo.bin", Buffer.from([0, 1, 2, 4, 255, 254]));
+  commit("redraw the logo");
+  unlinkSync(join(repo, "remove.txt"));
+  commit("remove a file");
+  write("empty.txt", "");
+  commit("add an empty file");
+  unlinkSync(join(repo, "empty.txt")); commit("delete an empty file");
+  write("café/plain.txt", "plain\n");
+  git("add", "café/plain.txt");
+  const oddBlob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], { input: "odd\n" }).toString().trim();
+  execFileSync("git", ["-C", repo, "update-index", "-z", "--index-info"], { input: Buffer.concat([
+    Buffer.from(`100644 blob ${oddBlob}\tcafé/`), Buffer.from([255]), Buffer.from(".txt\0"),
+  ]) });
+  git("commit", "-q", "-m", "add two siblings");
+  write(markup, "<script>alert(2)</script>\n");
+  commit(subject);
+}
 
 let browser, server, base;
 before(async () => {
+  buildRepository();
   const log = console.log;
   console.log = () => {};
   try {
@@ -74,12 +78,15 @@ before(async () => {
   }
   server = await serve(join(temp, "out", "site"), 0);
   base = `http://127.0.0.1:${server.address().port}/`;
-  browser = await chromium.launch();
+  browser = await chromium.launch({ env: { ...process.env, TMPDIR: temp } });
 });
 after(async () => {
-  await browser?.close();
-  if (server) await new Promise((resolve) => server.close(resolve));
-  rmSync(temp, { recursive: true, force: true });
+  try {
+    await browser?.close();
+  } finally {
+    try { if (server) await new Promise((resolve) => server.close(resolve)); }
+    finally { rmSync(temp, { recursive: true, force: true }); }
+  }
 });
 
 /** A page that fails the test on a script error, a dialog, or a request that leaves the site. */
@@ -252,7 +259,10 @@ test("the layout lens compares snapshots and moves either timeline point by mous
     assert.match(await to.getAttribute("aria-valuetext"), /redraw the logo/);
     assert.match(await from.getAttribute("aria-valuetext"), /count items in the total/);
     const box = await to.boundingBox();
-    await to.click({ position: { x: box.width / 2, y: box.height / 2 } });
+    // The slider includes the snapshot before the root. Click the "remove a file" point.
+    const min = Number(await to.getAttribute("min")), max = Number(await to.getAttribute("max"));
+    const index = Number(await commitButton(page, "remove a file").getAttribute("data-commit"));
+    await to.click({ position: { x: 8 + (box.width - 16) * (max - index - min) / (max - min), y: box.height / 2 } });
     assert.match(await to.getAttribute("aria-valuetext"), /remove a file/);
 
     const marks = () => page.locator(".ftree [data-layout]").evaluateAll((buttons) =>
@@ -271,6 +281,7 @@ test("the layout lens compares snapshots and moves either timeline point by mous
 
     // Reverse the range. The transient empty file and the persistent shared folder stay unmarked.
     await to.press("Home");
+    await to.press("ArrowRight");
     const reverse = Object.fromEntries(Object.entries(moved).map(([p, v]) => [p, v === "added" ? "removed" : "added"]));
     assert.deepEqual(await marks(), reverse);
     await from.press("End");
@@ -285,8 +296,27 @@ test("the layout lens compares snapshots and moves either timeline point by mous
 
 test("tree-ready marks a clickable tree with at most 200 mounted paths across expansion and paging", async () => {
   await withPage(async (page) => {
+    await page.addInitScript(() => {
+      const mark = performance.mark.bind(performance);
+      performance.mark = (name, ...args) => {
+        if (name === "tails:tree-ready") {
+          const rows = [...document.querySelectorAll("[data-tree] button.row")];
+          window.treeAtMark = { rows: rows.length, handlers: rows.filter((row) => typeof row.onclick === "function").length };
+        }
+        return mark(name, ...args);
+      };
+    });
     await page.goto(base);
-    await page.waitForFunction(() => performance.getEntriesByName("tails:tree-ready", "mark").length === 1);
+    await page.waitForFunction(() => performance.getEntriesByName("tails:tree-ready", "mark").length === 1 &&
+      performance.getEntriesByName("first-paint", "paint").length > 0);
+    const at = await page.evaluate(() => ({
+      ...window.treeAtMark,
+      paint: performance.getEntriesByName("first-paint", "paint")[0].startTime,
+      ready: performance.getEntriesByName("tails:tree-ready", "mark")[0].startTime,
+    }));
+    assert.equal(at.rows, 200);
+    assert.equal(at.handlers, at.rows);
+    assert.ok(at.paint <= at.ready, `first-paint ${at.paint} ms, tree-ready ${at.ready} ms`);
     const rows = page.locator("[data-tree] button.row");
     assert.equal(await rows.count(), 200);
     const wide = page.locator('[data-dir="wide/"]');
@@ -306,5 +336,57 @@ test("tree-ready marks a clickable tree with at most 200 mounted paths across ex
     await commitButton(page, "root").click();
     assert.ok(await rows.count() <= 200);
     assert.equal(await page.locator(".dchanges button").count(), 200);
+  });
+});
+
+test("the lens marks every root file and folder added from before the root", async () => {
+  const paths = git("ls-tree", "-r", "--name-only", root).split("\n");
+  const expected = new Set(paths);
+  for (const path of paths) {
+    for (let dir = dirname(path); dir !== "."; dir = dirname(dir)) expected.add(dir + "/");
+  }
+  await withPage(async (page) => {
+    await page.goto(base);
+    await page.getByRole("button", { name: "Compare layouts" }).click();
+    const from = page.getByRole("slider", { name: "From commit" });
+    await from.press("Home");
+    assert.match(await from.getAttribute("aria-valuetext"), /^Before .* root$/);
+    await commitButton(page, "root").locator("..").getByRole("button", { name: "To", exact: true }).click();
+    const actual = [];
+    const next = page.getByRole("button", { name: "Next paths" });
+    for (;;) {
+      const marks = await page.locator("[data-tree] [data-layout]").evaluateAll((buttons) =>
+        buttons.map(({ dataset: d }) => [d.path ?? d.dir, d.layout]));
+      for (const [path, status] of marks) { assert.equal(status, "added"); actual.push(path); }
+      if (!await next.isEnabled()) break;
+      await next.click();
+    }
+    assert.deepEqual(actual.sort(), [...expected].sort());
+  });
+});
+
+test("lens changes open the page of the first marked node in tree order", async () => {
+  const ordered = join(temp, "ordered");
+  mkdirSync(ordered);
+  const localGit = (...args) => execFileSync("git", ["-C", ordered, "-c", "user.name=tails", "-c", "user.email=tails@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" });
+  localGit("init", "-q", "-b", "main");
+  const add = (dir) => { mkdirSync(join(ordered, dir)); writeFileSync(join(ordered, dir, "file"), "text\n"); };
+  const save = (subject) => { localGit("add", "."); localGit("commit", "-qm", subject); };
+  for (let i = 0; i < 205; i++) add("middle-" + i);
+  save("unchanged folders");
+  add("aa"); save("add aa");
+  add("zz"); save("add zz");
+  assert.equal(run(["map", "--repo", ordered, "--out", join(temp, "out", "site", "ordered"), "--no-serve"]), 0);
+  await withPage(async (page) => {
+    await page.goto(base + "ordered/site/");
+    await page.getByRole("button", { name: "Compare layouts" }).click();
+    const from = page.getByRole("slider", { name: "From commit" });
+    await from.press("ArrowRight");
+    await from.press("ArrowLeft");
+    assert.match(await page.locator("[data-tree-pages] output").textContent(), /^1–200 /);
+    assert.equal(await treeFile(page, "aa/file").getAttribute("data-layout"), "added");
+    await page.getByRole("button", { name: "Next paths" }).click();
+    assert.equal(await treeFile(page, "zz/file").getAttribute("data-layout"), "added");
   });
 });

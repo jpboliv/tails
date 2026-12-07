@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { readCommitHunks, readFileHunks, type FileHunk, type HistoryMap } from "../src/history-map.js";
 import { git, tmp } from "./helpers.js";
 
+export const attributesOf = (map: HistoryMap) => ({ tip: map.head, unavailable: map.attributes?.repository === "unavailable" });
+
 export function repository(): string {
   const repo = tmp("tails-map-");
   git(repo, "init", "-q", "-b", "main");
@@ -179,7 +181,7 @@ export function assertMatchesGit(repo: string, map: HistoryMap): void {
     assert.equal(c.firstParentMissing, parentMissing);
     if (parentMissing) {
       assert.deepEqual(c.changes, []);
-      assert.throws(() => readCommitHunks(repo, c.sha), /first parent .* is missing/);
+      assert.throws(() => readCommitHunks(repo, c.sha, attributesOf(map)), /first parent .* is missing/);
       continue;
     }
     const changes = gitChanges(repo, c.parents[0] ?? emptyTree, c.sha);
@@ -187,12 +189,12 @@ export function assertMatchesGit(repo: string, map: HistoryMap): void {
       id: `${c.sha}:${g.path}`, status: STATUS[g.status[0]!], path: g.path, ...(g.oldPath === undefined ? {} : { oldPath: g.oldPath }),
       binary: g.binary, ...(g.binary ? {} : { added: g.added, deleted: g.deleted }),
     })), `changes of ${c.sha}`);
-    const hunks = readCommitHunks(repo, c.sha);
+    const hunks = readCommitHunks(repo, c.sha, attributesOf(map));
     assert.deepEqual([...hunks.keys()], changes.map((g) => g.path));
     for (const g of changes) {
       const label = `${c.sha} ${g.status} ${g.path}`;
       const fileHunks = hunks.get(g.path)!;
-      assert.deepEqual(readFileHunks(repo, c.sha, g.path), fileHunks, label);
+      assert.deepEqual(readFileHunks(repo, c.sha, g.path, attributesOf(map)), fileHunks, label);
       if (g.binary) assert.deepEqual(fileHunks, [], label);
       else assertHunksMatch(fileHunks, version(repo, g.oldMode, g.oldBlob), version(repo, g.newMode, g.newBlob), g.status === "T", label);
     }

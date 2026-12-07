@@ -258,7 +258,7 @@ word.
 
 ## See what changed
 
-`tails map` shows the recent history of any git repository, with or without spec documents:
+`tails map` runs on Linux and macOS. It shows the recent history of any Git repository, with or without spec documents.
 
 ```sh
 tails map --repo path/to/project
@@ -268,6 +268,8 @@ Tails reads the last 30 commits of the current branch, following first parents. 
 `map.json` and a `site/` folder next to it, serves the site at `http://127.0.0.1:4173` and opens
 your browser. Tails tries up to 20 consecutive ports starting at the requested port and stops at
 65535. If all are busy, choose another starting port with `--port`. Press Ctrl+C to stop it.
+The preview serves only `http://127.0.0.1:<port>/`. When forwarding a port, forward the same
+port number and open the printed address at `127.0.0.1`.
 
 The page lists the commits, newest first, beside the folder tree. Click a commit to highlight the
 files it changed, with their line counts. Click a file to read its diff. A removed line links to the
@@ -276,6 +278,8 @@ file as it was before the commit. Tails shows a binary file's status but not a d
 
 Choose **Compare layouts** and set **From** and **To** on the commits you want to compare.
 Drag either slider, or focus it and use the arrow keys to move one commit at a time.
+The earliest point shows the layout before the oldest mapped commit when its parent is available
+or the commit is a root.
 The tree marks files and folders added or removed between those snapshots. A rename marks
 the old path as removed and the new path as added. Select a commit title to return to its diffs.
 
@@ -298,9 +302,13 @@ so a small diff still opens.
 Tails never writes to the repository. To read a map written with `--no-serve` later, run
 `tails serve <dir>/site`, because browsers do not let a page read files from disk.
 
-A rerun replaces a Tails map document and a site carrying the `.tails-map-site` marker. Choose a
-fresh output folder for a site generated before this marker existed. A second publisher targeting
-the same folder reports the active lock.
+A rerun replaces a Tails map document and a site carrying the `.tails-map-site` marker.
+If an earlier `tails map` wrote a site without this marker, delete that site folder and run again.
+For any other unmarked site, pass `--out <another folder>`. Tails creates its home, maps and
+output folders with mode 0700. A run interrupted during publication can be recovered on the same host.
+
+The `tails.map/1` format is frozen once this branch merges. Tails checks the known fields when
+replacing a map and accepts unknown optional fields.
 
 Git reads committed attributes from the requested tip for the whole range. On Git versions without
 `--attr-source`, Tails uses an empty worktree and index and records this in `map.json`. Its optional
@@ -312,11 +320,13 @@ Run `npm run bench:map` in `cli/` with the project's Playwright Chromium install
 temporary repository with 50,000 files and 20,000 commits. Each of 20 runs maps 30 commits with
 a fresh CLI process, output folder and Chromium process. Timing starts at CLI spawn and ends at
 the browser's `tails:tree-ready` mark after the clickable tree has rendered. The OS file cache
-carries over between runs.
+carries over between runs. Set `TAILS_BENCH_DIR` to an existing folder on disk to put the fixture
+and outputs there.
 
 On an Intel Core Ultra X7 358H with 16 logical cores and 62.3 GiB of RAM, **p50 was 504.1 ms
 and p95 was 531.1 ms** against the 3,000 ms budget. This run used Linux 7.3.6-11-omarchy x64,
-Node 22.23.4 and Git 2.56.1, with all hunk files written before the preview started.
+Node 22.23.4 and Git 2.56.1. The fixture and outputs were on tmpfs, with all hunk files written
+before the preview started. On disk with the page cache evicted, p50 was 639 ms and the maximum was 670 ms.
 
 ## Other ways to run Tails
 

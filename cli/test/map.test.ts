@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -11,7 +11,7 @@ import { readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-m
 import type { HunkFile } from "../src/map-site.js";
 import { validate, type Schema } from "./map-schema.js";
 import { cli, git, read, tmp } from "./helpers.js";
-import { assertMatchesGit, commit, history, repository } from "./map-helpers.js";
+import { assertMatchesGit, attributesOf, commit, history, repository } from "./map-helpers.js";
 
 test("map works without specs and matches diff-tree status and numstat for every first-parent commit", () => {
   const { repo, root, merged } = history();
@@ -92,7 +92,7 @@ test("shallow history retains the true missing parent and never invents root add
   assert.deepEqual(boundary.parents, [parent]);
   assert.equal(boundary.firstParentMissing, true);
   assert.deepEqual(boundary.changes, []);
-  assert.throws(() => readFileHunks(clone, boundary.sha, "main.txt"), /first parent .* is missing/);
+  assert.throws(() => readFileHunks(clone, boundary.sha, "main.txt", attributesOf(map)), /first parent .* is missing/);
   assertMatchesGit(clone, map); // F10
   // A boundary whose parent arrived through another branch is diffed against that parent.
   git(repo, "branch", "other", parent);
@@ -126,7 +126,7 @@ test("unusual filenames survive NUL parsing, rename stats and literal hunk looku
   const changes = map.commits[0]!.changes;
   assert.ok(changes.some((c) => c.path === newPath && c.oldPath === oldPath && c.status === "renamed" && c.added === 0));
   assert.ok(changes.some((c) => c.path === "café ünïcode.txt" && c.oldPath === "dir with space/ñandú é.txt" && c.status === "renamed" && c.added === 1));
-  assert.deepEqual(readFileHunks(repo, sha, literal)[0]!.lines, [
+  assert.deepEqual(readFileHunks(repo, sha, literal, attributesOf(map))[0]!.lines, [
     { kind: "deleted", text: "old", oldLine: 1, newLine: null },
     { kind: "added", text: "new", oldLine: null, newLine: 1 },
   ]);
@@ -135,16 +135,16 @@ test("unusual filenames survive NUL parsing, rename stats and literal hunk looku
 
 test("hunks match git show with old/new line numbers, root and merge diffs", () => {
   const { repo, root, modified, merged } = history();
-  const hunks = readFileHunks(repo, modified, "code.txt");
+  const hunks = readFileHunks(repo, modified, "code.txt", { tip: merged });
   const patch = git(repo, "show", "--format=", "--unified=3", modified, "--", "code.txt");
   const body = patch.slice(patch.indexOf("@@ "));
   const rendered = hunks.map((h) => `@@ -${h.oldStart},${h.oldCount} +${h.newStart},${h.newCount} @@\n` + h.lines.map((l) => `${l.kind === "added" ? "+" : l.kind === "deleted" ? "-" : " "}${l.text}`).join("\n")).join("\n");
   assert.equal(rendered, body);
   assert.deepEqual(hunks[0]!.lines.map((l) => [l.oldLine, l.newLine]), [[1, 1], [2, null], [null, 2], [3, 3], [4, 4], [5, 5], [null, 6]]);
-  assert.deepEqual(readFileHunks(repo, root, "remove.txt")[0]!.lines, [{ kind: "added", text: "remove me", oldLine: null, newLine: 1 }]);
-  assert.deepEqual(readFileHunks(repo, merged, "side.txt")[0]!.lines, [{ kind: "added", text: "side", oldLine: null, newLine: 1 }]);
-  assert.deepEqual(readFileHunks(repo, merged, "main.txt"), []);
-  assert.deepEqual(readFileHunks(repo, "HEAD~2", "binary.dat"), []);
+  assert.deepEqual(readFileHunks(repo, root, "remove.txt", { tip: merged })[0]!.lines, [{ kind: "added", text: "remove me", oldLine: null, newLine: 1 }]);
+  assert.deepEqual(readFileHunks(repo, merged, "side.txt", { tip: merged })[0]!.lines, [{ kind: "added", text: "side", oldLine: null, newLine: 1 }]);
+  assert.deepEqual(readFileHunks(repo, merged, "main.txt", { tip: merged }), []);
+  assert.deepEqual(readFileHunks(repo, "HEAD~2", "binary.dat", { tip: merged }), []);
 });
 
 test("hunks preserve multiple hunks, deletion line numbers and missing final newline", () => {
@@ -155,13 +155,13 @@ test("hunks preserve multiple hunks, deletion line numbers and missing final new
   lines[1] = "changed 2"; lines[29] = "changed 30";
   writeFileSync(join(repo, "file"), lines.join("\n"));
   const sha = commit(repo, "two hunks");
-  const hunks = readFileHunks(repo, sha, "file");
+  const hunks = readFileHunks(repo, sha, "file", { tip: sha });
   assert.equal(hunks.length, 2);
   assert.deepEqual(hunks.flatMap((h) => h.lines).filter((l) => l.kind === "added").map((l) => l.newLine), [2, 30]);
   assert.ok(hunks[1]!.lines.filter((l) => l.kind !== "context").every((l) => l.noNewline));
   unlinkSync(join(repo, "file"));
   const deletion = commit(repo, "delete");
-  const removed = readFileHunks(repo, deletion, "file")[0]!;
+  const removed = readFileHunks(repo, deletion, "file", { tip: deletion })[0]!;
   assert.equal(removed.newCount, 0);
   assert.ok(removed.lines.every((l, i) => l.oldLine === i + 1 && l.newLine === null));
   assertMatchesGit(repo, readHistoryMap(repo)); // F10
@@ -186,8 +186,8 @@ test("copy and type changes retain their status, paths and counts", () => {
   assert.ok(changes.some((c) => c.status === "copied" && c.path === "copy" && c.oldPath === "source" && c.added === 0 && c.deleted === 0));
   assert.ok(changes.some((c) => c.status === "type-changed" && c.path === "type"));
   // F2: an exact copy of a source edited in the same commit has no hunks of its own.
-  assert.deepEqual(readFileHunks(repo, "HEAD", "copy"), []);
-  assert.equal(readFileHunks(repo, "HEAD", "type").length, 2);
+  assert.deepEqual(readFileHunks(repo, "HEAD", "copy", attributesOf(map)), []);
+  assert.equal(readFileHunks(repo, "HEAD", "type", attributesOf(map)).length, 2);
   assertMatchesGit(repo, map); // F10
 });
 
@@ -459,4 +459,34 @@ test("the hunk schema validates text, binary, file-too-large and commit-too-larg
 test("the map README states the 20-port retry bound and highest port", () => {
   const readme = read(new URL("../../README.md", import.meta.url).pathname);
   assert.match(readme, /up to 20 consecutive ports[^.]*65535/s);
+});
+
+test("the map README gives the exact preview address and same-port forwarding instructions", () => {
+  const guide = read(fileURLToPath(new URL("../../README.md", import.meta.url))).replace(/\s+/g, " ");
+  assert.match(guide, /only `http:\/\/127\.0\.0\.1:<port>\/`/);
+  assert.match(guide, /forward the same port number and open .*?`127\.0\.0\.1`/);
+});
+
+test("the benchmark uses TAILS_BENCH_DIR for its temporary fixture and documents both reference runs", () => {
+  const dir = tmp(), watch = join(dir, "watch.mjs"), seen = join(dir, "path");
+  // Stop at fixture creation, before fast-import and the 20 Chromium launches.
+  writeFileSync(watch, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+    const original = fs.mkdtempSync;
+    fs.mkdtempSync = (prefix, ...args) => {
+      if (String(prefix).endsWith("tails-map-bench-")) {
+        fs.writeFileSync(${JSON.stringify(seen)}, prefix);
+        throw new Error("benchmark fixture observed");
+      }
+      return original(prefix, ...args);
+    };
+    syncBuiltinESMExports();`);
+  const result = spawnSync(process.execPath, ["--import", pathToFileURL(watch).href,
+    fileURLToPath(new URL("../../bench/map.mjs", import.meta.url))], {
+    cwd: dir, env: { ...process.env, TAILS_BENCH_DIR: "disk" }, encoding: "utf8",
+  });
+  assert.match(result.stderr, /benchmark fixture observed/);
+  assert.equal(read(seen), join(dir, "disk", "tails-map-bench-"));
+  const doc = read(fileURLToPath(new URL("../../README.md", import.meta.url))).replace(/\s+/g, " ");
+  assert.match(doc, /tmpfs/);
+  assert.match(doc, /page cache evicted, p50 was 639 ms and the maximum was 670 ms/);
 });

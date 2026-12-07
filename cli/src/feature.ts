@@ -165,7 +165,7 @@ export function checkSlug(slug: string): void {
 
 export function ensureHome(home: string): void {
   if (existsSync(home)) return;
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
   writeFileSync(
     join(home, "README.md"),
     "# Tails features\n\nEach `.yml` file here lists the documents and pull requests of one feature.\n" +

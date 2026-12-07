@@ -89,8 +89,9 @@ function hunkFile(c: MapCommit, ch: MapChange, i: number, patch: FilePatch): Hun
     ...(hasSource(c, ch, patch) ? { source: sourcePath(c.sha, i) } : {}), diff: "text",
   };
   if (ch.binary) return { ...file, diff: "binary" };
+  if (patch.bytes > DIFF_LIMIT) return { ...file, diff: "too-large" };
   if (!patch.hunks) return { ...file, diff: "commit-too-large" };
-  return patch.bytes > DIFF_LIMIT ? { ...file, diff: "too-large" } : { ...file, hunks: patch.hunks };
+  return { ...file, hunks: patch.hunks };
 }
 
 type ObjectInfo = { oid: string; type: string; size: number };
@@ -204,14 +205,16 @@ function indexHtml(map: HistoryMap): string {
   };
   // "<" never reaches the HTML parser, so no path or subject can close the script element.
   const json = JSON.stringify(data).replace(/</g, "\\u003c");
+  const firstPoint = map.commits.at(-1)!.firstParentMissing ? 0 : -1;
+  const lastPoint = map.commits.length - 1;
   const body = `<div class="map-app">
 <section class="map-col map-commits" aria-labelledby="map-commits-h">
 <h2 id="map-commits-h">Commits <span class="muted small">${plural(map.commits.length, "commit")}, newest first</span></h2>
 <div class="layout-controls">
-<button type="button" data-compare aria-controls="layout-points" aria-pressed="false"${map.commits.length < 2 ? " disabled" : ""}>Compare layouts</button>
+<button type="button" data-compare aria-controls="layout-points" aria-pressed="false"${firstPoint === lastPoint ? " disabled" : ""}>Compare layouts</button>
 <fieldset id="layout-points" data-lens hidden><legend>Compare commit snapshots</legend>
 ${["From", "To"].map((label, i) => `<label for="point-${i}">${label} commit</label>
-<output for="point-${i}"></output><input id="point-${i}" type="range" min="0" max="${map.commits.length - 1}" value="${i ? map.commits.length - 1 : 0}">`).join("\n")}
+<output for="point-${i}"></output><input id="point-${i}" type="range" min="${firstPoint}" max="${lastPoint}" value="${i ? lastPoint : lastPoint === 0 ? firstPoint : 0}">`).join("\n")}
 </fieldset></div>
 <ol class="commits">
 ${commits.join("\n")}
@@ -425,6 +428,13 @@ if(!current||current.index!==ci)selectCommit(ci);if(m[2]===undefined)return;var 
 if(current.file!==i)selectFile(i,m[3]);else if(m[3])mark(current.commit.sha+"/"+i+"/"+m[3])}
 commitButtons.forEach(function(b){b.addEventListener("click",function(){selectCommit(Number(b.dataset.commit))})});
 addEventListener("hashchange",fromHash);fromHash();
-// The first frame lays out the clickable rows. The next frame records their availability.
-requestAnimationFrame(function(){requestAnimationFrame(function(){performance.mark("tails:tree-ready")})});
+// Paint timing can arrive after the second animation frame. Wait for the browser to
+// confirm presentation when it exposes paint entries, including an already buffered paint.
+requestAnimationFrame(function(){requestAnimationFrame(function(){
+  function ready(){performance.mark("tails:tree-ready")}
+  if(typeof PerformanceObserver==="undefined" || !PerformanceObserver.supportedEntryTypes?.includes("paint") ||
+    performance.getEntriesByType("paint").length){ready();return}
+  var observer=new PerformanceObserver(function(){observer.disconnect();ready()});
+  observer.observe({type:"paint",buffered:true});
+})});
 })();`;

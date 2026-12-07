@@ -185,7 +185,8 @@ export function createMapTree(data: PageData, pageSize: number, onFile: (i: numb
       }
     }
     visit(root);
-    page = Math.max(0, Math.floor((anchor ? visible.indexOf(anchor) : 0) / pageSize));
+    const first = anchor ? visible.indexOf(anchor) : visible.findIndex((node) => layout.has(node));
+    page = Math.max(0, Math.floor(first / pageSize));
     renderPage();
   }
   function turnPage(step: number) {
@@ -250,8 +251,8 @@ export function createMapTree(data: PageData, pageSize: number, onFile: (i: numb
     const last = data.commits.length - 1;
     const [from, to] = sliders.map((s, i) => {
       const index = last - s.valueAsNumber;
-      const c = data.commits[index]!;
-      const label = c.sha.slice(0, 7) + " " + c.subject;
+      const c = data.commits[Math.min(index, last)]!;
+      const label = (index > last ? "Before " : "") + c.sha.slice(0, 7) + " " + c.subject;
       labels[i]!.textContent = label;
       s.setAttribute("aria-valuetext", label);
       return index;
@@ -276,7 +277,7 @@ export function createMapTree(data: PageData, pageSize: number, onFile: (i: numb
       b.setAttribute("aria-pressed", String(!!label));
     });
     openAncestors(dirs);
-    rebuild(layout.keys().next().value);
+    rebuild();
     summary.textContent = layout.size ? "Files +" + added + " −" + removed + " · Folders +" + foldersAdded + " −" + foldersRemoved : "No layout changes";
   }
   document.querySelector(".commits")!.addEventListener("click", (event) => {
@@ -288,7 +289,7 @@ export function createMapTree(data: PageData, pageSize: number, onFile: (i: numb
   });
   for (const slider of sliders) slider.oninput = updateLayout;
   compare.onclick = () => {
-    if (!lens.hidden) { onCommit(data.commits.length - 1 - sliders[1]!.valueAsNumber); return; }
+    if (!lens.hidden) { onCommit(data.commits.length - 1 - Math.max(0, sliders[1]!.valueAsNumber)); return; }
     lens.hidden = false;
     compare.setAttribute("aria-pressed", "true");
     if (selected >= 0) sliders[1]!.value = String(data.commits.length - 1 - selected);

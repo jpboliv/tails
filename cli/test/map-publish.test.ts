@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { featureCommand } from "../src/feature-cli.js";
 import { mapCommand } from "../src/map-cli.js";
 import { cli, git, read, snapshot, tmp } from "./helpers.js";
 import { commit } from "./map-helpers.js";
@@ -97,6 +98,8 @@ test("publication refuses writable output or non-sticky ancestors and accepts a 
   let result = generate(repo, out);
   assert.equal(result.code, 2);
   assert.ok(result.stderr.includes(out));
+  assert.match(result.stderr, /group-write.*other-write/);
+  assert.match(result.stderr, /chmod g-w,o-w/);
   chmodSync(out, 0o700);
   chmodSync(parent, 0o777);
   result = generate(repo, out);
@@ -203,24 +206,124 @@ test("a failed final rename restores both old artifacts byte for byte", (t) => {
   assert.ok(read(join(out, "site", "index.html")).includes(second));
 });
 
-test("two publishers targeting one output cannot interleave their revisions", (t) => {
+test("two publishers targeting one output cannot interleave their revisions", () => {
   const { repo, first, second } = fixture(), out = tmp();
-  const rename = fs.renameSync;
   let other: ReturnType<typeof spawnSync> | undefined;
-  const mock = t.mock.method(fs, "renameSync", (from: string, to: string) => {
-    if (!other) {
-      other = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.js", import.meta.url)),
+  assert.equal(mapCommand(repo, { home: out, out, ref: first, serve: false }, {
+    beforeRename() {
+      other ??= spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.js", import.meta.url)),
         "map", "--repo", repo, "--out", out, "--ref", second, "--no-serve"], { timeout: 10_000 });
-    }
-    rename(from, to);
-  });
-  syncBuiltinESMExports();
-  try { assert.equal(generate(repo, out, first).code, 0); }
-  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+    },
+  }), 0);
   assert.equal(other?.status, 2);
   assert.match(String(other.stderr), /another map publication/);
+  assert.ok(String(other.stderr).includes(join(out, ".tails-map.lock")));
+  assert.match(String(other.stderr), /deleted when no other tails map runs/);
   assert.equal(JSON.parse(read(join(out, "map.json"))).head, first);
   assert.ok(read(join(out, "site", "index.html")).includes(first));
   assert.equal(read(join(out, "site", "index.html")).includes(second), false);
   assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+});
+
+test("the next publisher recovers a SIGKILL before each rename and leaves one matching pair", () => {
+  const { repo, first, second } = fixture(), out = tmp(), reference = tmp();
+  assert.equal(generate(repo, reference, second).code, 0);
+  const worker = `import { mapCommand } from ${JSON.stringify(new URL("../src/map-cli.js", import.meta.url).href)};
+    const [repo, out, ref, at] = process.argv.slice(1);
+    let count = 0;
+    mapCommand(repo, { out, home: out, ref, serve: false }, {
+      beforeRename() { if (++count === Number(at)) process.kill(process.pid, "SIGKILL"); }
+    });`;
+  for (const at of ["1", "2", "3", "4"]) {
+    assert.equal(generate(repo, out, first).code, 0);
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", worker, repo, out, second, at]);
+    assert.equal(child.signal, "SIGKILL", String(child.stderr));
+    const next = generate(repo, out, second);
+    assert.equal(next.code, 0, next.stderr);
+    assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+    assert.deepEqual(pair(out), pair(reference));
+  }
+});
+
+test("site generation completes before taking the publication lock", (t) => {
+  const { repo } = fixture(), out = tmp(), seen: boolean[] = [];
+  const original = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (String(args[0]).endsWith("/site/index.html")) seen.push(fs.existsSync(join(out, ".tails-map.lock")));
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try { assert.equal(generate(repo, out).code, 0); } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(seen, [false]);
+});
+
+test("an unmarked default site gives the upgrade path and preserves its contents", () => {
+  const { repo } = fixture(), home = tmp();
+  const run = () => cli("map", "--repo", repo, "--home", home, "--no-serve");
+  const first = run();
+  assert.equal(first.code, 0, first.stderr);
+  const site = dirname(first.stdout.split("\n")[1]!);
+  fs.unlinkSync(join(site, ".tails-map-site"));
+  const before = snapshot(site), again = run();
+  assert.equal(again.code, 2);
+  assert.ok(again.stderr.includes(`${site} has no .tails-map-site marker. If an earlier tails map wrote it, delete it and run again; otherwise pass --out <another folder>.`), again.stderr);
+  assert.deepEqual(snapshot(site), before);
+});
+
+test("unsupported platforms refuse before reading Git or creating the output", () => {
+  const parent = tmp(), out = join(parent, "out");
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+    assert.throws(() => mapCommand(join(parent, "no-repo"), { home: out, serve: false }), /Linux and macOS only/);
+  } finally { Object.defineProperty(process, "platform", descriptor); }
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test("feature creates a private Tails home and the default map works under umask 002", async () => {
+  const { repo } = fixture(), home = join(tmp(), "home");
+  const previous = process.umask(0o002);
+  try {
+    const code = await featureCommand(["new"], {
+      name: "One", home, port: 0, open: false, serve: false, prs: [],
+      links: { prd: ["https://github.com/acme/docs/blob/main/prds/ONE-1.md"], tdd: [], tests: [] },
+    }, { commit: () => "1".repeat(40), file: () => "# One\n", pull: () => { throw new Error("unexpected pull request"); }, pullFiles: () => [] });
+    assert.equal(code, 0);
+    const result = cli("map", "--repo", repo, "--home", home, "--no-serve");
+    assert.equal(result.code, 0, result.stderr);
+    for (const dir of [home, join(home, "maps"), dirname(result.stdout.split("\n")[0]!)]) {
+      assert.equal(statSync(dir).mode & 0o777, 0o700, dir);
+    }
+  } finally { process.umask(previous); }
+});
+
+test("native path spelling and a pinned directory inode identify the same output", (t) => {
+  const { repo } = fixture(), parent = tmp(), actual = join(parent, "actual"), alias = join(parent, "ALIAS");
+  mkdirSync(actual);
+  symlinkSync(actual, alias, "dir");
+  const out = join(actual, "out");
+  mkdirSync(out);
+  const native = fs.realpathSync.native;
+  const mock = t.mock.method(fs.realpathSync, "native", (path: fs.PathLike) => {
+    const canonical = native(path);
+    return canonical === out ? join(alias, "out") : canonical;
+  });
+  try {
+    const result = generate(repo, out);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+  } finally { mock.mock.restore(); }
+});
+
+test("an owned version 1 map accepts unknown optional keys at every level", () => {
+  const { repo } = fixture(), out = tmp(), path = join(out, "map.json");
+  assert.equal(generate(repo, out).code, 0);
+  const map = JSON.parse(read(path));
+  map.attributes ??= {};
+  for (const record of [map, map.attributes, map.commits[0], map.commits[0].changes[0], map.files[0]]) {
+    record.futureOption = { enabled: true };
+  }
+  writeFileSync(path, JSON.stringify(map));
+  const result = generate(repo, out);
+  assert.equal(result.code, 0, result.stderr);
 });

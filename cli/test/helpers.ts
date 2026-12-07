@@ -1,8 +1,9 @@
 // Test helpers: run the CLI in-process and capture what a user would see.
-import { cpSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { afterEach } from "node:test";
 import { fileURLToPath } from "node:url";
 import { run } from "../src/cli.js";
 
@@ -10,9 +11,16 @@ import { run } from "../src/cli.js";
 export const FIXTURES = fileURLToPath(new URL("../../test/fixtures/", import.meta.url));
 export const fixture = (name: string): string => join(FIXTURES, name);
 
+const temporaryFolders: string[] = [];
+afterEach(() => {
+  for (const dir of temporaryFolders.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
 /** A fresh directory, by its real path: on macOS the temp dir /var/… is a link to /private/var/…, and tails reports real paths. */
 export function tmp(prefix = "tails-"): string {
-  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  temporaryFolders.push(dir);
+  return dir;
 }
 
 export interface CliResult {

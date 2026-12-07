@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { cpus, release, tmpdir, totalmem, type } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -36,7 +36,7 @@ async function sample(repository, out, trace) {
     });
     clearTimeout(timeout);
     const serving = epoch();
-    browser = await chromium.launch();
+    browser = await chromium.launch({ env: { ...process.env, TMPDIR: temp } });
     const page = await browser.newPage();
     await page.goto(url);
     await page.waitForFunction(() => performance.getEntriesByName("tails:tree-ready").length > 0);
@@ -59,7 +59,7 @@ async function sample(repository, out, trace) {
   }
 }
 
-const temp = mkdtempSync(join(tmpdir(), "tails-map-bench-"));
+const temp = mkdtempSync(resolve(process.env.TAILS_BENCH_DIR || tmpdir(), "tails-map-bench-"));
 try {
   const cpu = cpus();
   console.log(`${cpu[0].model}, ${cpu.length} logical cores, ${(totalmem() / 2 ** 30).toFixed(1)} GiB, ${type()} ${release()} ${process.arch}`);
