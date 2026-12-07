@@ -237,7 +237,12 @@ function takeLock(out: Directory, stage: Directory, self: Owner): () => void {
   writeNew(join(prepared, name), JSON.stringify({ ...self, fresh }));
   const lock = join(out.access(), LOCK);
   const lockPath = join(out.path, LOCK);
-  const busy = () => new TailsInputError(`another map publication holds ${lockPath}. The lock folder can be deleted when no other tails map runs. Run rm -r '${lockPath.replaceAll("'", "'\\''")}'.`);
+  const busy = (stageName?: string) => {
+    const folders = stageName ? "The lock and staging folders" : "The lock folder";
+    const paths = stageName ? [lockPath, join(out.path, stageName)] : [lockPath];
+    const quoted = paths.map((path) => `'${path.replaceAll("'", "'\\''")}'`).join(" ");
+    return new TailsInputError(`another map publication holds ${lockPath}. ${folders} can be deleted when no other tails map runs. Run rm -r ${quoted}.`);
+  };
   for (;;) {
     try { renameSync(prepared, lock); break; } catch (e) {
       if (!["EEXIST", "ENOTEMPTY", "ENOTDIR"].includes(errorCode(e) ?? "")) throw e;
@@ -253,7 +258,7 @@ function takeLock(out: Directory, stage: Directory, self: Owner): () => void {
       const token = join(lock, old), owner = readOwner(token);
       if (!owner?.fresh || !exitedHere(owner, self)) {
         if (!entry(token)) continue;
-        throw busy();
+        throw busy(owner ? old : undefined);
       }
       // Preserve the transaction before vacating the lock. A different contender can
       // now win the lock and still find the same recovery record.
@@ -262,7 +267,7 @@ function takeLock(out: Directory, stage: Directory, self: Owner): () => void {
         if (errorCode(e) !== "EEXIST") throw e;
         const id = entry(token);
         if (!id) continue;
-        if (!same(entry(journal), id)) throw busy();
+        if (!same(entry(journal), id)) throw busy(old);
       }
       unlinkSync(token);
     } catch (e) {
@@ -458,6 +463,10 @@ async function writeInterruptibly(writer: Generator<void, void>): Promise<boolea
     }
     // A signal can also arrive during the final synchronous renames and staging removal.
     await yieldToSignals();
+  } catch (e) {
+    // A group signal can stop a synchronous Git read before Node runs our handler.
+    await yieldToSignals();
+    if (!signal) throw e;
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);

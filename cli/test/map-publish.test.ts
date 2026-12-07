@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs, { chmodSync, constants, mkdirSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { hostname } from "node:os";
@@ -269,6 +270,40 @@ function interruptAt(repo: string, out: string, ref: string, body: string) {
     "map", "--repo", repo, "--out", out, "--ref", ref, "--no-serve"], { encoding: "utf8", timeout: 15_000 });
 }
 
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  test(`${signal} to the process group during a Git patch read preserves the previous pair`, async () => {
+    const { repo, first, second } = fixture(), out = tmp(), bin = tmp();
+    assert.equal(generate(repo, out, first).code, 0);
+    const before = pair(out), wrapper = join(bin, "git"), reading = wrapper + ".reading";
+    writeFileSync(reading, "");
+    writeFileSync(wrapper, `#!/bin/sh
+for arg do
+  if [ "$arg" = "-p" ] && [ ! -s "$0.reading" ]; then
+    echo ready > "$0.reading"
+    sleep 5
+    break
+  fi
+done
+PATH="$TAILS_TEST_PATH" exec git "$@"
+`, { mode: 0o755 });
+    const watcher = fs.watch(reading);
+    try {
+      const child = spawn(process.execPath, [cliPath, "map", "--repo", repo, "--out", out, "--ref", second, "--no-serve"], {
+        detached: true, stdio: ["ignore", "ignore", "pipe"], timeout: 15_000, killSignal: "SIGKILL",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TAILS_TEST_PATH: process.env.PATH },
+      });
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+      watcher.once("change", () => process.kill(-child.pid!, signal));
+      const [code, received] = await once(child, "close");
+      assert.equal(received, signal, `exit ${code}, stderr ${stderr}`);
+      assert.equal(stderr, "");
+      assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+      assert.deepEqual(pair(out), before);
+    } finally { watcher.close(); }
+  });
+}
+
 for (const signal of ["SIGINT", "SIGTERM", "SIGKILL"] as const) {
   test(`${signal} during site generation leaves a clean pair on restart`, () => {
     const { repo, first, second } = fixture(), out = tmp(), reference = tmp();
@@ -408,7 +443,7 @@ for (const field of ["bootId", "pidNamespace", "startTime"] as const) {
     writeFileSync(join(stage, "owner.json"), JSON.stringify(owner));
     const before = pair(out), result = generate(repo, out);
     assert.equal(result.code, 2, result.stdout);
-    assert.ok(result.stderr.includes(lock));
+    assert.ok(result.stderr.includes(`rm -r '${lock}' '${stage}'`), result.stderr);
     assert.deepEqual(pair(out), before);
   });
 }

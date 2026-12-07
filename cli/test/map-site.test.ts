@@ -429,7 +429,7 @@ test("an overflowing commit with 1000 small files uses at most ten diff-tree pro
   const events = readFileSync(trace, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
   const calls: string[][] = events.filter((e) => e.event === "start").map((e) => e.argv)
     .filter((args) => args.includes("diff-tree") || args.includes("tails-file-patch"));
-  assert.deepEqual(overflows, ["whole commit"]);
+  assert.deepEqual(overflows, ["whole commit", "file paths"]);
   assert.ok(calls.length <= 10, `${calls.length} diff-tree processes for 1001 files`);
   assert.ok(calls.filter((args) => args.includes("tails-file-patch")).length >= 2, "both the singleton and batch use the Git alias");
   const changes = map.commits[0]!.changes;
@@ -442,7 +442,7 @@ test("an overflowing commit with 1000 small files uses at most ten diff-tree pro
   t.diagnostic(`${calls.length} diff-tree processes for ${changes.length} byte-compared hunk files`);
 });
 
-test("four 20 MiB short-line files and 1000 small files fit a 512 MiB heap with one overflowing patch read", (t) => {
+test("four 20 MiB short-line files and 1000 small files fit a 512 MiB heap with bounded Git reads", (t) => {
   const repo = repository();
   for (let i = 0; i < 1000; i++) writeFileSync(join(repo, `small-${i}`), `small ${i}\n`);
   const rows = Buffer.alloc(20 << 20, "x\n");
@@ -453,8 +453,14 @@ test("four 20 MiB short-line files and 1000 small files fit a 512 MiB heap with 
   assert.equal(run.status, 0, run.stderr);
   const result = JSON.parse(run.stdout);
   t.diagnostic(run.stdout.trim());
-  assert.deepEqual(result.overflows, ["whole commit"]);
-  assert.equal(result.boundedSingles, 4);
+  const [whole, ...files]: { paths: string[]; maxBuffer: number }[] = result.overflows;
+  assert.deepEqual(whole, { paths: [], maxBuffer: 64 << 20 });
+  assert.equal(files.length, 4);
+  for (const { paths, maxBuffer } of files) {
+    assert.equal(paths.length, 1);
+    assert.ok(maxBuffer >= DIFF_LIMIT && maxBuffer < DIFF_LIMIT + 1024, String(maxBuffer));
+  }
+  assert.equal(result.nodeStarts, 0);
   assert.deepEqual(result.labels, { "too-large": 4, text: 1000 });
   // All hunk file paths and bytes from 86ec78a, with only the commit ID and size label normalized.
   assert.equal(result.digest, "f5c556c7aac38f96cb6e7dc4f65a32b19c2102f5ed10db8a8bbbe4428a1e7579");

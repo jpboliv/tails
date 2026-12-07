@@ -1,11 +1,10 @@
 // Local, first-parent Git history. No spec documents or working-tree files are read.
 import { isUtf8 } from "node:buffer";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { TailsInputError } from "./model.js";
 
 export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "type-changed";
@@ -82,31 +81,7 @@ export interface AttributeSource { tip: string; unavailable?: boolean }
 interface Repository { path: string; verified: boolean; safeDirectory?: boolean }
 const mappedRepositories = new WeakMap<ResolvedCommit, Repository>();
 
-interface PatchBounds { paths: Buffer[]; maxBuffer: number; prefixOnly?: boolean }
-
-// Keep the public hunk readers synchronous. For a known large blob a Node child reads
-// at most one byte past the file budget, stops Git, and returns that prefix or the full diff.
-// Git errors (including attribute-source fallback) keep their status and stderr.
-const readerPath = fileURLToPath(import.meta.url);
-if (process.argv[1] === readerPath && process.argv[2] === "--git-prefix") {
-  const length = Number(process.argv[3]) + 1;
-  const git = spawn("git", process.argv.slice(4), { stdio: ["ignore", "pipe", "inherit"] });
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  git.stdout.on("data", (chunk: Buffer) => {
-    const part = chunk.subarray(0, length - bytes);
-    chunks.push(part);
-    bytes += part.length;
-    if (bytes === length) {
-      git.stdout.destroy();
-      git.kill();
-    }
-  });
-  git.on("close", (code) => {
-    if (code === 0 || bytes === length) process.stdout.write(Buffer.concat(chunks, bytes));
-    else process.exitCode = code ?? 1;
-  });
-}
+interface PatchBounds { paths: Buffer[]; maxBuffer: number }
 
 /** Node encodes argv as UTF-8. Git's own (non-shell) alias parser can receive other path bytes
  * through a private config file. Both quoting layers preserve literal quotes, backslashes and LF. */
@@ -130,15 +105,11 @@ function run(root: Repository, args: string[], options: string[] = [], env: Node
     const call = () => {
       const gitArgs = [...PINS.config, ...(root.safeDirectory ? ["-c", `safe.directory=${root.path}`] : []),
         pathMode, "-C", root.path, ...options, ...argv];
-      const prefix = bounds?.prefixOnly;
-      const output = execFileSync(prefix ? process.execPath : "git",
-        prefix ? [readerPath, "--git-prefix", String(maxBuffer), ...gitArgs] : gitArgs, {
-          input, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], maxBuffer: prefix ? maxBuffer + 1 : maxBuffer,
-          env: { ...process.env, ...PINS.env, ...env,
-            ...(bounds && { GIT_GLOB_PATHSPECS: undefined, GIT_NOGLOB_PATHSPECS: undefined, GIT_ICASE_PATHSPECS: undefined }) },
-        });
-      if (prefix && output.length > maxBuffer) throw new GitOutputTooLargeError("file patch exceeds its display limit");
-      return output;
+      return execFileSync("git", gitArgs, {
+        input, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], maxBuffer,
+        env: { ...process.env, ...PINS.env, ...env,
+          ...(bounds && { GIT_GLOB_PATHSPECS: undefined, GIT_NOGLOB_PATHSPECS: undefined, GIT_ICASE_PATHSPECS: undefined }) },
+      });
     };
     try { return call(); } catch (e) {
       if (root.safeDirectory || !(e as { stderr?: Buffer }).stderr?.toString("utf8").startsWith("fatal: detected dubious ownership in repository at ")) throw e;
@@ -643,10 +614,10 @@ function checkedPatch(commit: ResolvedCommit, path: string, record: PatchRecord,
 }
 
 function readFilePatch(repository: Repository, commit: ResolvedCommit, source: AttributeSource,
-  path: string, record: PatchRecord, limit: number, prefixOnly = false): PatchRecord {
+  path: string, record: PatchRecord, limit: number): PatchRecord {
   const paths = (record.oldPath === undefined ? [path] : [record.oldPath, path]).map(exactPathspec);
   const filter = record.oldPath === undefined ? record.code : "RC";
-  const bounds = { paths, maxBuffer: limit + record.rawBytes + 1 + (record.code === "C" ? 4 : 0), prefixOnly };
+  const bounds = { paths, maxBuffer: limit + record.rawBytes + 1 + (record.code === "C" ? 4 : 0) };
   const output = comparison(repository, commit, source, [...PATCH, "--diff-filter=" + filter], bounds, record.oldPath !== undefined);
   const patch = checkedPatch(commit, path, record, parsePatch(output).get(path));
   // With only one destination Git may call a copy a rename. Account for the two header labels.
@@ -656,9 +627,9 @@ function readFilePatch(repository: Repository, commit: ResolvedCommit, source: A
 
 function recoverFilePatches(repo: Repository, commit: ResolvedCommit, source: AttributeSource,
   records: Map<string, PatchRecord>, changes: MapChange[], limit: number): void {
-  function single(path: string, prefixOnly = false) {
+  function single(path: string) {
     const record = records.get(path)!;
-    try { records.set(path, readFilePatch(repo, commit, source, path, record, limit, prefixOnly)); } catch (e) {
+    try { records.set(path, readFilePatch(repo, commit, source, path, record, limit)); } catch (e) {
       if (!(e instanceof GitOutputTooLargeError)) throw e;
       record.bytes = limit + 1;
     }
@@ -701,7 +672,7 @@ function recoverFilePatches(repo: Repository, commit: ResolvedCommit, source: At
     const record = records.get(path)!;
     const blobBytes = sizeOf(record.oldBlob) + sizeOf(record.newBlob);
     if (blobBytes > limit) {
-      single(path, true);
+      single(path);
       continue;
     }
     const bytes = exactPathspec(path).length + 1;
@@ -713,7 +684,7 @@ function recoverFilePatches(repo: Repository, commit: ResolvedCommit, source: At
       batch(paths);
       paths = []; argvBytes = 0; patchBytes = 1;
     }
-    if (bound >= MAX_OUTPUT) { single(path, true); continue; }
+    if (bound >= MAX_OUTPUT) { single(path); continue; }
     paths.push(path);
     argvBytes += bytes;
     patchBytes += bound;
