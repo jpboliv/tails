@@ -1,17 +1,25 @@
 // The tails map site: escaping, the hunk file layout, both size caps and how many Git processes it starts.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { delimiter, join } from "node:path";
 import test from "node:test";
 import { GitOutputTooLargeError, readCommitHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
+import * as historyReader from "../src/history-map.js";
 import { DIFF_LIMIT, gitIn, hasSource, hunkPath, pathBytes, renderMapSite, SOURCE_LIMIT, sourcePath, type GitRunner, type HunkFile } from "../src/map-site.js";
-import { esc } from "../src/html.js";
+import { esc, page } from "../src/html.js";
+import { validate } from "./map-schema.js";
 import { git, tmp } from "./helpers.js";
 import { commit, history, plainGit, repository, withEnv } from "./map-helpers.js";
 
 const hunkFile = (site: Map<string, string>, sha: string, index: number): HunkFile => JSON.parse(site.get(hunkPath(sha, index))!) as HunkFile;
 const count = (text: string, pattern: RegExp): number => text.match(pattern)?.length ?? 0;
+
+function validateHunkFiles(...files: HunkFile[]): void {
+  const schema = JSON.parse(readFileSync(new URL("../../schemas/tails.map-hunks-1.schema.json", import.meta.url), "utf8"));
+  for (const file of files) validate(file, schema);
+}
 
 test("paths, subjects, author names and file content render as text, in the page and in its data", () => {
   const repo = repository();
@@ -136,6 +144,7 @@ test("a file diff above 1 MiB shows as too large with its line counts", () => {
   assert.ok(11_000 * 100 > DIFF_LIMIT);
   assert.deepEqual([fits.path, fits.diff, fits.hunks![0]!.lines.length], ["fits.txt", "text", 10_000]);
   assert.ok(10_000 * 100 + 32 < DIFF_LIMIT);
+  validateHunkFiles(big);
 });
 
 test("a commit patch above the reader's 64 MiB buffer shows its files as too large, and the rest of the map still renders", () => {
@@ -163,6 +172,7 @@ test("a commit patch above the reader's 64 MiB buffer shows its files as too lar
   ]);
   assert.equal(hunkFile(site, after, 0).diff, "text");
   assert.ok(site.get(sourcePath(huge, 2))!.includes(`<span>small</span>`));
+  validateHunkFiles(hunkFile(site, huge, 0), hunkFile(site, huge, 1), hunkFile(site, after, 0));
 });
 
 /** A repository with three commits that change files, and one empty commit. */
@@ -178,7 +188,7 @@ function counted(files: number): string {
   return repo;
 }
 
-test("hunks take one read per commit, never one per file; source pages take two Git processes in all", () => {
+test("hunks take one read per commit and source pages batch their object checks and reads", () => {
   // Through the seams: the hunk reader and the Git runner.
   for (const files of [2, 20]) {
     const repo = counted(files);
@@ -187,11 +197,13 @@ test("hunks take one read per commit, never one per file; source pages take two 
     const calls: string[][] = [];
     const real = gitIn(repo);
     const site = renderMapSite(map, {
-      readHunks: (sha) => { reads.push(sha); return readCommitHunks(repo, sha); },
+      readPatch: (sha) => { reads.push(sha); return historyReader.readCommitPatch(repo, sha, { tip: map.head }); },
       git: (args, options) => { calls.push(args); return real(args, options); },
     });
     assert.deepEqual(reads, map.commits.filter((c) => c.changes.length).map((c) => c.sha), "the empty commit takes no read");
-    assert.deepEqual(calls, [["cat-file", "--batch-check", "-Z"], ["cat-file", "--batch"]]);
+    assert.deepEqual(calls, [
+      ["cat-file", "--batch-check", "-Z"], ...(calls.length === 3 ? [["cat-file", "--batch-check"]] : []), ["cat-file", "--batch"],
+    ]);
     assert.equal([...site.keys()].filter((p) => p.startsWith("hunks/")).length, files + files + files / 2);
   }
   // And the Git processes themselves: a logging `git` first on PATH, as in the F5 test.
@@ -208,10 +220,10 @@ test("hunks take one read per commit, never one per file; source pages take two 
   assert.equal(few.filter((line) => / diff-tree /.test(line)).length, 3, "one diff-tree per commit with changes");
   assert.equal(many.filter((line) => / diff-tree /.test(line)).length, 3);
   assert.equal(many.length, few.length, "the process count does not grow with the number of files");
-  assert.equal(many.filter((line) => /cat-file --batch/.test(line)).length, 2);
+  assert.equal(many.filter((line) => /cat-file --batch(?: |$)/.test(line)).length, 1);
 });
 
-test("a path with a line break gets its source page through -Z; a Git without -Z says it cannot look it up", () => {
+test("parent object IDs keep ordinary and newline-bearing paths intact with both batch delimiters", () => {
   const repo = repository();
   const odd = "line\nbreak.txt";
   writeFileSync(join(repo, odd), "old\n");
@@ -222,8 +234,15 @@ test("a path with a line break gets its source page through -Z; a Git without -Z
   const sha = commit(repo, "edit");
   const map = readHistoryMap(repo);
   assert.deepEqual(map.commits[0]!.changes.map((c) => c.path), [odd, "plain.txt"]);
-  assert.ok(renderMapSite(map).get(sourcePath(sha, 0))!.includes("<span>old</span>"));
   const real = gitIn(repo);
+  // Exercise the NUL protocol even when the host only supports newline batch records.
+  const nulGit: GitRunner = (args, options) => {
+    if (!args.includes("-Z")) return real(args, options);
+    const names = options!.input!.toString().split("\0").slice(0, -1);
+    const ids = names.map((name) => git(repo, "rev-parse", "--verify", "--end-of-options", name));
+    return Buffer.from(real(["cat-file", "--batch-check"], { input: Buffer.from(ids.join("\n") + "\n") }).toString().replaceAll("\n", "\0"));
+  };
+  const modern = renderMapSite(map, { git: nulGit });
   const calls: string[][] = [];
   const oldGit: GitRunner = (args, options) => {
     calls.push(args);
@@ -232,8 +251,11 @@ test("a path with a line break gets its source page through -Z; a Git without -Z
   };
   const site = renderMapSite(map, { git: oldGit });
   assert.deepEqual(calls, [["cat-file", "--batch-check", "-Z"], ["cat-file", "--batch-check"], ["cat-file", "--batch"]]);
-  assert.match(site.get(sourcePath(sha, 0))!, /This path holds a line break, and this Git cannot look it up/);
-  assert.ok(site.get(sourcePath(sha, 1))!.includes("<span>old plain</span>"));
+  for (const result of [modern, site, renderMapSite(map)]) {
+    assert.ok(result.get(sourcePath(sha, 0))!.includes('<div class="ln" id="L1">'));
+    assert.ok(result.get(sourcePath(sha, 0))!.includes("<span>old</span>"));
+    assert.ok(result.get(sourcePath(sha, 1))!.includes("<span>old plain</span>"));
+  }
 });
 
 test("pathBytes turns a path as map.json writes it back into Git's bytes", () => {
@@ -242,4 +264,103 @@ test("pathBytes turns a path as map.json writes it back into Git's bytes", () =>
   assert.deepEqual(pathBytes('"\\"caf\\\\350.txt\\""'), Buffer.from('"caf\\350.txt"'));
   assert.deepEqual(pathBytes('"tab\\there\\n"'), Buffer.from("tab\there\n"));
   assert.deepEqual(pathBytes('a"'), Buffer.from('a"'));
+});
+
+test("only diff-tree patch overflow is recoverable while metadata keeps its Git error", (t) => {
+  const { repo } = history();
+  const map = readHistoryMap(repo, { limit: 1 });
+  let fail = "cat-file";
+  const original = childProcess.execFileSync;
+  const mock = t.mock.method(childProcess, "execFileSync", (cmd: string, args: string[], options: object) => {
+    if (cmd === "git" && args.includes(fail)) throw Object.assign(new Error("fixture output limit"), { code: "ENOBUFS" });
+    return Reflect.apply(original, childProcess, [cmd, args, options]);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => renderMapSite(map), (e: Error) =>
+      !(e instanceof GitOutputTooLargeError) && /git cat-file printed more than 64 MiB/.test(e.message));
+    for (fail of ["log", "rev-parse", "ls-tree", "config"]) {
+      assert.throws(() => readHistoryMap(repo), (e: Error) =>
+        !(e instanceof GitOutputTooLargeError) && e.message.includes(`git ${fail} printed more than 64 MiB`));
+    }
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("Git-produced patches exactly at 1 MiB and one byte over include headers and no-newline markers", () => {
+  const repo = repository();
+  const sizes: [string, number][] = [["exact.txt", DIFF_LIMIT], ["limit.txt", DIFF_LIMIT + 1]];
+  for (const [name, size] of sizes) {
+    // Use Git's own overhead, including the full object IDs, path and EOF marker.
+    writeFileSync(join(repo, name), "x"); git(repo, "add", name);
+    const probe = plainGit(repo, ["diff", "--cached", "--full-index", "--no-color", "--", name]);
+    assert.match(probe.toString(), /\\ No newline at end of file/);
+    const content = Buffer.alloc(size - probe.length + 1, 0x78);
+    content[0] = 0xff; // decoded display length differs from the original byte count
+    writeFileSync(join(repo, name), content);
+  }
+  const sha = commit(repo, "exact patch sizes");
+  const map = readHistoryMap(repo);
+  const site = renderMapSite(map);
+  for (const [index, [name, size]] of sizes.entries()) {
+    const patch = plainGit(repo, ["diff-tree", "-r", "--root", "--no-commit-id", "-p", "--full-index", sha, "--", name]);
+    assert.equal(patch.length, size);
+    const file = hunkFile(site, sha, index);
+    assert.deepEqual([file.path, file.added, file.diff], [name, 1, size === DIFF_LIMIT ? "text" : "too-large"]);
+    if (size === DIFF_LIMIT) assert.equal(file.hunks![0]!.lines[0]!.noNewline, true);
+    else assert.equal(file.hunks, undefined);
+  }
+});
+
+test("a removed gitlink line opens the recorded submodule pointer without its object", () => {
+  const repo = repository();
+  const old = "1".repeat(40), now = "2".repeat(40);
+  for (const oid of [old, now]) {
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${oid},vendor`);
+    git(repo, "commit", "-q", "-m", "record pointer");
+  }
+  const map = readHistoryMap(repo, { limit: 1 });
+  const sha = map.head, site = renderMapSite(map), file = hunkFile(site, sha, 0);
+  const removed = file.hunks![0]!.lines.find((l) => l.kind === "deleted")!;
+  assert.deepEqual([removed.oldLine, removed.text], [1, `Subproject commit ${old}`]);
+  const source = site.get(file.source!)!;
+  assert.equal(count(source, /class="ln"/g), 1);
+  assert.ok(source.includes('id="L1"'));
+  assert.ok(source.includes(`<span>${removed.text}</span>`));
+});
+
+test("copies and type changes get a parent page only when the diff removes lines", () => {
+  const repo = repository(), lines = Array.from({ length: 20 }, (_, i) => `line ${i}\n`).join("");
+  writeFileSync(join(repo, "source"), lines);
+  writeFileSync(join(repo, "empty"), ""); writeFileSync(join(repo, "type"), "target");
+  commit(repo, "root");
+  writeFileSync(join(repo, "source"), lines.replace("line 0", "source edit"));
+  writeFileSync(join(repo, "exact"), lines);
+  writeFileSync(join(repo, "longer"), lines + "added\n");
+  writeFileSync(join(repo, "edited"), lines.replace("line 19", "copy edit"));
+  for (const path of ["type", "empty"]) { unlinkSync(join(repo, path)); symlinkSync("target", join(repo, path)); }
+  const sha = commit(repo, "copies and type changes");
+  const map = readHistoryMap(repo, { limit: 1 }), site = renderMapSite(map);
+  const cases: Record<string, [string, boolean]> = {
+    exact: ["copied", false], longer: ["copied", false], edited: ["copied", true],
+    empty: ["type-changed", false], type: ["type-changed", true], source: ["modified", true],
+  };
+  assert.equal(map.commits[0]!.changes.length, Object.keys(cases).length);
+  map.commits[0]!.changes.forEach((ch, index) => {
+    const f = hunkFile(site, sha, index), [status, source] = cases[ch.path]!;
+    assert.equal(ch.status, status);
+    assert.equal(!!f.source, source, ch.path);
+    assert.equal(site.has(sourcePath(sha, index)), source, ch.path);
+    if (source) assert.ok(site.get(f.source!)!.includes('id="L1"'));
+  });
+});
+
+test("the HTML shell accepts navigation and extra styles while preserving report defaults", () => {
+  const options = { path: "index.html", title: "title", section: null, body: "body", source: "fixture" };
+  const nav = '<nav aria-label="Custom">Navigation</nav>', css = ".example{display:block}";
+  const html = page({ ...options, navigation: nav, extraStyles: css });
+  assert.ok(html.includes(nav));
+  assert.ok(html.includes(css + "</style>"));
+  assert.equal(html.includes('aria-label="Report"'), false);
+  assert.equal(page(options), page({ ...options, extraStyles: "" }));
+  assert.ok(page(options).includes('<nav class="primary" aria-label="Report">'));
 });

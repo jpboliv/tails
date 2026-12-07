@@ -24,7 +24,9 @@ const removedLine = app[4];
 write("src/app.js", app.join("\n"));
 write("src/util/format.js", "export const format = (n) => n.toFixed(2);\n");
 write("docs/guide.md", "# Guide\n\nRead me.\n");
-write("old/name.txt", "a file that moves\n");
+write("shared/old/name.txt", "a file that moves\n");
+const moveText = Array.from({ length: 20 }, (_, i) => `row ${i}\n`).join("");
+write("shared/old/edited.txt", moveText);
 write("remove.txt", "a file that goes\n");
 write("logo.bin", Buffer.from([0, 1, 2, 3, 255]));
 commit("root");
@@ -32,13 +34,25 @@ app[4] = "  for (const item of items) sum += item.price * item.count;";
 write("src/app.js", app.join("\n"));
 write("src/util/format.js", "export const format = (n) => n.toFixed(2);\nexport const cents = (n) => Math.round(n * 100);\n");
 const edit = commit("count items in the total");
-mkdirSync(join(repo, "new"));
-git("mv", "old/name.txt", "new/name.txt");
+mkdirSync(join(repo, "shared", "new"));
+git("mv", "shared/old/name.txt", "shared/new/name.txt");
+git("mv", "shared/old/edited.txt", "shared/new/edited.txt");
+write("shared/new/edited.txt", moveText.replace("row 7", "updated row"));
 commit("move the name file");
 write("logo.bin", Buffer.from([0, 1, 2, 4, 255, 254]));
 commit("redraw the logo");
 unlinkSync(join(repo, "remove.txt"));
 commit("remove a file");
+write("empty.txt", "");
+commit("add an empty file");
+unlinkSync(join(repo, "empty.txt")); commit("delete an empty file");
+write("café/plain.txt", "plain\n");
+git("add", "café/plain.txt");
+const oddBlob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], { input: "odd\n" }).toString().trim();
+execFileSync("git", ["-C", repo, "update-index", "-z", "--index-info"], { input: Buffer.concat([
+  Buffer.from(`100644 blob ${oddBlob}\tcafé/`), Buffer.from([255]), Buffer.from(".txt\0"),
+]) });
+git("commit", "-q", "-m", "add two siblings");
 const markup = "<img src=x onerror=alert(1)>.txt";
 write(markup, "<script>alert(2)</script>\n");
 const subject = "<script>alert(3)</script> markup in a subject";
@@ -123,11 +137,17 @@ test("a rename shows both paths, a binary change shows no diff, and deleted path
     await page.goto(base);
     assert.match(await treeFile(page, "remove.txt").textContent(), /deleted/);
     await commitButton(page, "move the name file").click();
-    await treeFile(page, "new/name.txt").click();
+    await treeFile(page, "shared/new/name.txt").click();
     await page.locator(".dhead .dpaths").waitFor();
-    assert.deepEqual(await page.locator(".dhead .dpaths code").allTextContents(), ["old/name.txt", "new/name.txt"]);
+    assert.deepEqual(await page.locator(".dhead .dpaths code").allTextContents(), ["shared/old/name.txt", "shared/new/name.txt"]);
     assert.match(await page.locator(".dhead").textContent(), /^renamed/);
-    assert.match(await treeFile(page, "old/name.txt").textContent(), /renamed away/);
+    assert.match(await treeFile(page, "shared/old/name.txt").textContent(), /renamed away/);
+    for (const dir of ["shared/", "shared/old/", "shared/new/"]) {
+      const row = page.locator(`.ftree button[data-dir="${dir}"]`);
+      assert.match(await row.getAttribute("class"), /changed/);
+      assert.equal(await row.getAttribute("title"), "2 changed files");
+      assert.equal(await row.locator(".ct").textContent(), "+1−1");
+    }
     await page.getByText("No line changes: the content is the same at both paths.").waitFor();
     await commitButton(page, "redraw the logo").click();
     await treeFile(page, "logo.bin").click();
@@ -186,5 +206,30 @@ test("a line anchor in the address opens its commit, its file and the line", asy
     await page.waitForFunction((id) => document.querySelector(".dl.hl")?.id === id, `${edit}/0/R6`);
     assert.equal(await page.locator(".dl.hl").count(), 1);
     assert.equal(await page.evaluate(() => location.hash), `#${edit}/0/R6`);
+  });
+});
+
+test("a non-UTF-8 leaf and its UTF-8 sibling share their folder and its totals", async () => {
+  await withPage(async (page) => {
+    await page.goto(base);
+    await commitButton(page, "add two siblings").click();
+    const folder = page.locator('.ftree button[data-dir="café/"]');
+    assert.equal(await folder.count(), 1);
+    assert.equal(await folder.getAttribute("title"), "2 changed files");
+    assert.equal(await folder.locator(".ct").textContent(), "+2−0");
+    const names = await folder.locator("..").locator(".file .name").allTextContents();
+    assert.deepEqual(names.sort(), ['"\\377.txt"', "plain.txt"]);
+  });
+});
+
+test("empty added and deleted files describe their status", async () => {
+  await withPage(async (page) => {
+    await page.goto(base);
+    for (const [subject, status] of [["add an empty file", "added"], ["delete an empty file", "deleted"]]) {
+      await commitButton(page, subject).click();
+      await treeFile(page, "empty.txt").click();
+      await page.locator(".dbody .empty").filter({ hasNotText: "Loading" }).waitFor();
+      assert.equal(await page.locator(".dbody .empty").textContent(), `An empty file was ${status}.`);
+    }
   });
 });

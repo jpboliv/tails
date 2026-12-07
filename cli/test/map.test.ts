@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
 import type { HunkFile } from "../src/map-site.js";
+import { validate, type Schema } from "./map-schema.js";
 import { cli, git, read, tmp } from "./helpers.js";
 import { assertMatchesGit, commit, history, repository } from "./map-helpers.js";
 
@@ -259,13 +260,20 @@ test("F3: a dangling symlink or a hard link planted at map.json never leads a wr
     assert.equal(result.code, 2, result.stdout);
     assert.match(result.stderr, /map\.json is a symbolic link to a missing path/);
   }
-  // A hard link to a tracked file: the map replaces the link and leaves the file alone.
+  // An unrelated hard link is refused. A hard-linked Tails document can be replaced safely.
   const linked = tmp(); linkSync(join(repo, "file"), join(linked, "map.json"));
   const result = cli("map", "--repo", repo, "--out", linked, "--no-serve");
-  assert.equal(result.code, 0, result.stderr);
-  assert.equal((JSON.parse(read(join(linked, "map.json"))) as HistoryMap).schema, "tails.map/1");
-  assert.deepEqual(readdirSync(linked), ["map.json", "site"]);
-  assert.equal(statSync(join(repo, "file")).nlink, 1);
+  assert.equal(result.code, 2, result.stderr);
+  assert.ok(result.stderr.includes(join(linked, "map.json")));
+  assert.deepEqual(readdirSync(linked), ["map.json"]);
+  assert.equal(statSync(join(repo, "file")).nlink, 2);
+  const valid = tmp(), external = join(tmp(), "previous.json");
+  assert.equal(cli("map", "--repo", repo, "--out", valid, "--no-serve").code, 0);
+  linkSync(join(valid, "map.json"), external);
+  const original = read(external);
+  assert.equal(cli("map", "--repo", repo, "--out", valid, "--no-serve").code, 0);
+  assert.equal(statSync(external).nlink, 1);
+  assert.equal(read(external), original);
   assert.equal(read(join(repo, "file")), "ok\n");
   assert.ok(!existsSync(join(repo, "planted.json")));
   assert.equal(git(repo, "status", "--porcelain"), "");
@@ -298,14 +306,16 @@ test("F3: a link planted at site/ or inside an old site never leads a write into
   assert.equal(refused.code, 2);
   assert.match(refused.stderr, /\/site: map output must be outside repository/);
   assert.deepEqual(readdirSync(intoRepo), ["site"]);
-  // A link at site/ to a folder outside: the link is replaced and the folder is left alone.
+  // A link at site/ is foreign output even when its target is outside the checkout.
   const elsewhere = tmp(); writeFileSync(join(elsewhere, "keep.txt"), "keep\n");
   const linked = tmp(); symlinkSync(elsewhere, join(linked, "site"));
-  assert.equal(cli("map", "--repo", repo, "--out", linked, "--no-serve").code, 0);
-  assert.ok(lstatSync(join(linked, "site")).isDirectory());
+  assert.equal(cli("map", "--repo", repo, "--out", linked, "--no-serve").code, 2);
+  assert.ok(lstatSync(join(linked, "site")).isSymbolicLink());
   assert.deepEqual(readdirSync(elsewhere), ["keep.txt"]);
   // Links inside an old site go with it, unfollowed, and nothing stale stays.
-  const old = tmp(); mkdirSync(join(old, "site", "hunks"), { recursive: true });
+  const old = tmp();
+  assert.equal(cli("map", "--repo", repo, "--out", old, "--ref", "HEAD^", "--no-serve").code, 0);
+  unlinkSync(join(old, "site", "index.html"));
   symlinkSync(join(repo, "file"), join(old, "site", "index.html"));
   linkSync(join(repo, "file"), join(old, "site", "hunks", "stale.json"));
   symlinkSync(repo, join(old, "site", "src"));
@@ -326,7 +336,7 @@ test("tails map accepts --port, --no-open and --no-serve, and names a bad --port
   const result = cli("map", "--repo", repo, "--out", out, "--port", "4999", "--no-open", "--no-serve");
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout, `${join(out, "map.json")}\n${join(out, "site", "index.html")}`);
-  assert.deepEqual(readdirSync(join(out, "site")).sort(), ["hunks", "index.html"]);
+  assert.deepEqual(readdirSync(join(out, "site")).sort(), [".tails-map-site", "hunks", "index.html"]);
   for (const port of ["http", "-1", "65536", "1.5"]) {
     const bad = cli("map", "--repo", repo, "--out", out, "--no-serve", `--port=${port}`);
     assert.equal(bad.code, 2);
@@ -382,54 +392,6 @@ test("defaults cap at 30 commits and restored paths are present at head", () => 
   assert.equal(readHistoryMap(join(repo, "nested"), { limit: 1 }).repository, repo);
 });
 
-// Test-only validator for every keyword used by this schema. No runtime dependency.
-type Schema = { type?: string; const?: unknown; enum?: unknown[]; required?: string[]; properties?: Record<string, Schema>; additionalProperties?: boolean; items?: Schema; minItems?: number; maxItems?: number; minimum?: number; pattern?: string; format?: string; allOf?: Schema[]; anyOf?: Schema[]; not?: Schema; if?: Schema; then?: Schema; else?: Schema };
-
-// F8: the validator fails on any keyword, type or format it does not implement, anywhere in the schema.
-const KEYWORDS = new Set(["$schema", "$id", "title", "description", "type", "const", "enum", "required", "properties", "additionalProperties", "items", "minItems", "maxItems", "minimum", "pattern", "format", "allOf", "anyOf", "not", "if", "then", "else"]);
-function assertImplemented(schema: Schema, at = "#"): void {
-  for (const [key, value] of Object.entries(schema)) {
-    assert.ok(KEYWORDS.has(key), `${at}: the test validator does not implement "${key}"`);
-    if (key === "type") assert.ok(["array", "boolean", "integer", "number", "object", "string"].includes(value as string), `${at}: the test validator does not implement type "${value}"`);
-    if (key === "format") assert.equal(value, "date-time", `${at}: the test validator does not implement format "${value}"`);
-    if (key === "additionalProperties" || key === "items") assert.equal(typeof value, key === "items" ? "object" : "boolean", `${at}: the test validator does not implement this form of "${key}"`);
-  }
-  for (const [name, sub] of Object.entries(schema.properties ?? {})) assertImplemented(sub, `${at}/properties/${name}`);
-  for (const key of ["items", "not", "if", "then", "else"] as const) if (schema[key]) assertImplemented(schema[key], `${at}/${key}`);
-  for (const key of ["allOf", "anyOf"] as const) (schema[key] ?? []).forEach((sub, i) => assertImplemented(sub, `${at}/${key}/${i}`));
-}
-
-function validate(value: unknown, schema: Schema): void {
-  assertImplemented(schema);
-  check(value, schema);
-}
-
-function check(value: unknown, schema: Schema): void {
-  if (schema.type) assert.ok(schema.type === "array" ? Array.isArray(value) : schema.type === "integer" ? Number.isInteger(value) : schema.type === "object" ? value !== null && typeof value === "object" && !Array.isArray(value) : typeof value === schema.type);
-  if ("const" in schema) assert.deepEqual(value, schema.const);
-  if (schema.enum) assert.ok(schema.enum.includes(value));
-  if (schema.minimum !== undefined) assert.ok((value as number) >= schema.minimum);
-  if (schema.pattern) assert.match(value as string, new RegExp(schema.pattern));
-  if (schema.format === "date-time") assert.ok(!Number.isNaN(Date.parse(value as string)));
-  if (Array.isArray(value)) {
-    if (schema.minItems !== undefined) assert.ok(value.length >= schema.minItems);
-    if (schema.maxItems !== undefined) assert.ok(value.length <= schema.maxItems);
-    if (schema.items) for (const item of value) check(item, schema.items);
-  } else if (typeof value === "object" && value !== null) {
-    const object = value as Record<string, unknown>;
-    for (const key of schema.required ?? []) assert.ok(key in object, `missing ${key}`);
-    for (const [key, item] of Object.entries(object)) {
-      if (schema.additionalProperties === false) assert.ok(schema.properties && key in schema.properties, `undocumented ${key}`);
-      if (schema.properties?.[key]) check(item, schema.properties[key]);
-    }
-  }
-  const matches = (s: Schema) => { try { check(value, s); return true; } catch { return false; } };
-  for (const s of schema.allOf ?? []) check(value, s);
-  if (schema.anyOf) assert.ok(schema.anyOf.some(matches));
-  if (schema.not) assert.ok(!matches(schema.not));
-  if (schema.if) { const branch = matches(schema.if) ? schema.then : schema.else; if (branch) check(value, branch); }
-}
-
 test("map.json documents every key and satisfies its schema, including binary and shallow records", () => {
   const { repo } = history();
   const out = tmp();
@@ -465,4 +427,36 @@ test("F8: the test validator fails on a schema keyword, type or format that it d
   const format = structuredClone(schema);
   format.properties!.head!.format = "uri";
   assert.throws(() => validate(map, format), /does not implement format "uri"/);
+});
+
+test("the schema validator requires own properties and rejects false subschemas explicitly", () => {
+  assert.throws(() => validate({}, { required: ["constructor"] }), /missing constructor/);
+  assert.throws(() => validate({ constructor: "mine" }, { properties: {}, additionalProperties: false }), /undocumented constructor/);
+  assert.throws(() => validate({ value: 1 }, JSON.parse('{"properties":{"value":false}}')), /requires an object schema/);
+  assert.throws(() => validate({}, JSON.parse('{"not":false}')), /requires an object schema/);
+});
+
+test("the hunk schema validates text, binary, file-too-large and commit-too-large fixtures", () => {
+  const schema = JSON.parse(read(new URL("../../schemas/tails.map-hunks-1.schema.json", import.meta.url).pathname)) as Schema;
+  const base = { schema: "tails.map-hunks/1", commit: "a".repeat(40), change: 0, path: "src/app.ts", status: "modified" };
+  const text = { ...base, diff: "text", binary: false, added: 1, deleted: 1, source: `src/${base.commit}/0.html`,
+    hunks: [{ oldStart: 1, oldCount: 2, newStart: 1, newCount: 2, lines: [
+      { kind: "context", text: "same", oldLine: 1, newLine: 1 },
+      { kind: "deleted", text: "old", oldLine: 2, newLine: null },
+      { kind: "added", text: "new", oldLine: null, newLine: 2, noNewline: true },
+    ] }] };
+  const binary = { ...base, binary: true, diff: "binary" };
+  const over = { ...base, binary: false, diff: "too-large", added: 20, deleted: 1 };
+  const commitOver = { ...over, diff: "commit-too-large" };
+  for (const file of [text, binary, over, commitOver]) validate(file, schema);
+  for (const bad of [{ ...binary, hunks: [] }, { ...binary, added: 1 }, { ...over, hunks: [] }, { ...commitOver, deleted: undefined },
+    { ...text, hunks: undefined }, { ...text, oldPath: "foreign" }, { ...text, status: "renamed" },
+    { ...text, hunks: [{ ...text.hunks[0], lines: [{ kind: "added", text: "", oldLine: 1, newLine: 1 }] }] }]) {
+    assert.throws(() => validate(JSON.parse(JSON.stringify(bad)), schema));
+  }
+});
+
+test("the map README states the 20-port retry bound and highest port", () => {
+  const readme = read(new URL("../../README.md", import.meta.url).pathname);
+  assert.match(readme, /up to 20 consecutive ports[^.]*65535/s);
 });

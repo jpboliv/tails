@@ -266,7 +266,8 @@ tails map --repo path/to/project
 
 Tails reads the last 30 commits of the current branch, following first parents. It writes
 `map.json` and a `site/` folder next to it, serves the site at `http://127.0.0.1:4173` and opens
-your browser. If that port is busy, Tails takes the next free one. Press Ctrl+C to stop it.
+your browser. Tails tries up to 20 consecutive ports starting at the requested port and stops at
+65535. If all are busy, choose another starting port with `--port`. Press Ctrl+C to stop it.
 
 The page lists the commits, newest first, beside the folder tree. Click a commit to highlight the
 files it changed, with their line counts. Click a file to read its diff. A removed line links to the
@@ -278,7 +279,7 @@ file as it was before the commit. Tails shows a binary file's status but not a d
 | `--repo <path>` | The repository to map. The default is the current folder. |
 | `--ref <ref>` | Start at this branch, tag or commit instead of `HEAD`. |
 | `--limit <n>` | How many commits to read, from 1 to 1000. The default is 30. |
-| `--out <dir>` | Where to write `map.json` and `site/`. It must be outside the repository. |
+| `--out <dir>` | Where to write `map.json` and `site/`. Choose a folder outside the repository that does not contain the checkout. |
 | `--home <dir>` | The Tails folder. Without `--out`, the map goes to `<Tails folder>/maps/<repo folder>-<hash>/`. |
 | `--port <n>` | The first port to try. The default is 4173. |
 | `--no-open` | Serve the site without opening a browser. |
@@ -286,6 +287,14 @@ file as it was before the commit. Tails shows a binary file's status but not a d
 
 Tails never writes to the repository. To read a map written with `--no-serve` later, run
 `tails serve <dir>/site`, because browsers do not let a page read files from disk.
+
+A rerun replaces a Tails map document and a site carrying the `.tails-map-site` marker. Choose a
+fresh output folder for a site generated before this marker existed. A second publisher targeting
+the same folder reports the active lock.
+
+Git reads committed attributes from the requested tip for the whole range. On Git versions without
+`--attr-source`, Tails uses an empty worktree and index and records this in `map.json`. Its optional
+`attributes` field also identifies local `info/attributes` or diff driver settings that Git applies.
 
 ## Other ways to run Tails
 

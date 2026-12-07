@@ -1,8 +1,10 @@
 // tails map against Git's edge cases: copies, user configuration, process count, path bytes, partial clones.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { createHash } from "node:crypto";
+import { renderMapSite } from "../src/map-site.js";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { readCommitHunks, readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
@@ -139,7 +141,8 @@ test("F5: one Git process reads the hunks of all the files in a commit", () => {
   };
   const smallCalls = calls(() => assert.equal(readCommitHunks(repo, small).size, 1));
   const bigCalls = calls(() => assert.equal(readCommitHunks(repo, big).size, 20));
-  assert.deepEqual(bigCalls, ["rev-parse", "rev-parse", "rev-parse", "cat-file", "diff-tree"]);
+  const fallback = readHistoryMap(repo).attributes?.repository === "unavailable";
+  assert.deepEqual(bigCalls, ["rev-parse", "rev-parse", "rev-parse", "cat-file", "diff-tree", ...(fallback ? ["rev-parse", "diff-tree"] : [])]);
   assert.deepEqual(smallCalls, bigCalls);
   // readFileHunks no longer rebuilds the map: no git log, no ls-tree of the whole head tree.
   assert.deepEqual(calls(() => assert.equal(readFileHunks(repo, big, "f7.txt").length, 1)), bigCalls);
@@ -180,8 +183,92 @@ test("F7: a partial clone that lacks objects names the clone and the missing obj
   const missing = () => git(clone, "rev-list", "--objects", "--missing=print", "--all").split("\n").filter((line) => line.startsWith("?"));
   const absent = missing();
   assert.ok(absent.length > 0);
-  const result = cli("map", "--repo", clone, "--out", tmp());
+  const bin = tmp(), calls = join(bin, "calls");
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+  const result = withEnv({ PATH: `${bin}${delimiter}${process.env.PATH}` }, () => cli("map", "--repo", clone, "--out", tmp()));
+  assert.match(read(calls).split("\n").find((args) => args.includes(" config --get-regexp ")) ?? "", /--literal-pathspecs/);
   assert.equal(result.code, 2);
   assert.match(result.stderr, /^tails: .*\/partial: this is a partial clone of promisor remote "origin", and object [0-9a-f]{40,64} is not local\. tails map never fetches objects: fetch them first, or map a full clone\.$/);
   assert.deepEqual(missing(), absent);
+});
+
+test("the mapped tip governs two checkouts despite dirty, personal and system attributes and drivers", () => {
+  const repo = repository();
+  writeFileSync(join(repo, ".gitattributes"), "past.txt -diff\n");
+  for (const name of ["past.txt", "tracked.txt", "driver.txt"]) writeFileSync(join(repo, name), "before\n");
+  writeFileSync(join(repo, "driver.txt"), [..."aeaiiiiaiiaaeeaaeaeieeiaaa"].join("\n") + "\n");
+  const root = commit(repo, "root rules");
+  writeFileSync(join(repo, ".gitattributes"), "tracked.txt -diff\ndriver.txt diff=maptest\n");
+  for (const name of ["past.txt", "tracked.txt", "driver.txt"]) writeFileSync(join(repo, name), "after\n");
+  writeFileSync(join(repo, "driver.txt"), [..."aeeiaieiiieeiaaeaiaiiaaeeeaa"].join("\n") + "\n");
+  const tip = commit(repo, "mapped rules");
+  const dir = tmp(), checkout = join(dir, "checkout");
+  function capture() {
+    const out = tmp(), r = cli("map", "--repo", checkout, "--ref", tip, "--out", out, "--no-serve");
+    assert.equal(r.code, 0, r.stderr);
+    const json = read(join(out, "map.json")), parsed: HistoryMap = JSON.parse(json);
+    return { json, parsed, hunks: parsed.commits.map((c) => c.changes.map((ch, i) =>
+      [read(join(out, "site", "hunks", c.sha, i + ".json")), readFileHunks(checkout, c.sha, ch.path, parsed.head)])) };
+  }
+  git(repo, "clone", "-q", "--local", repo, checkout);
+  const reference = capture();
+  // Mount the second independent checkout at the very same canonical path so the bytes are comparable.
+  renameSync(checkout, join(dir, "first"));
+  git(repo, "clone", "-q", "--local", repo, checkout);
+  git(checkout, "checkout", "-q", root);
+  writeFileSync(join(checkout, ".gitattributes"), "* -diff\n"); git(checkout, "add", ".gitattributes");
+  writeFileSync(join(checkout, ".gitattributes"), "past.txt -diff\ntracked.txt diff\n");
+  const attrs = join(dir, "personal-attrs"), config = join(dir, "personal-config");
+  writeFileSync(attrs, "*.txt -diff\n");
+  writeFileSync(config, `[core]\n attributesFile = ${attrs}\n bigFileThreshold = 1\n[diff "maptest"]\n binary = true\n algorithm = histogram\n`);
+  git(checkout, "config", "core.bigFileThreshold", "1");
+  git(checkout, "config", "diff.maptest.algorithm", "histogram");
+  const changed = withEnv({ GIT_CONFIG_GLOBAL: config, GIT_CONFIG_SYSTEM: config, GIT_CONFIG_NOSYSTEM: "0", GIT_ATTR_SOURCE: root }, capture);
+  assert.equal(changed.json, reference.json);
+  assert.deepEqual(changed.hunks, reference.hunks);
+  for (const c of changed.parsed.commits) {
+    const binary = c.changes.filter((ch) => ch.binary).map((ch) => ch.path);
+    assert.deepEqual(binary, changed.parsed.attributes?.repository === "unavailable" ? [] : ["tracked.txt"]);
+  }
+  // Git always consults info/attributes, including when its override disagrees with the committed rules.
+  const info = "past.txt -diff\n";
+  writeFileSync(join(checkout, ".git", "info", "attributes"), info);
+  const override = capture().parsed;
+  assert.equal(override.attributes?.infoAttributesSha256, createHash("sha256").update(info).digest("hex"));
+  assert.ok(override.commits.every((c) => c.changes.find((ch) => ch.path === "past.txt")!.binary));
+  git(checkout, "config", "diff.maptest.binary", "true");
+  const local = capture().parsed;
+  const records = plainGit(checkout, ["config", "--includes", "-z", "--get-regexp", "^diff\\..+\\.(binary|funcname|xfuncname)$"]);
+  assert.equal(local.attributes?.localDiffDriversSha256, createHash("sha256").update(records).digest("hex"));
+  if (!local.attributes?.repository) assert.ok(local.commits.every((c) => c.changes.find((ch) => ch.path === "driver.txt")!.binary));
+});
+
+test("Git without --attr-source ignores worktree and index attributes and records the fallback", () => {
+  const repo = repository();
+  writeFileSync(join(repo, ".gitattributes"), "*.txt -diff\n");
+  writeFileSync(join(repo, "file.txt"), "hello\n");
+  const sha = commit(repo, "root");
+  const bin = tmp();
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nfor a do case "$a" in --attr-source=*) echo 'unknown option: --attr-source' >&2; exit 129;; esac; done\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  withEnv({ PATH: `${bin}${delimiter}${process.env.PATH}` }, () => {
+    const map = readHistoryMap(repo);
+    assert.equal(map.attributes?.repository, "unavailable");
+    assert.equal(map.commits[0]!.changes.find((ch) => ch.path === "file.txt")!.binary, false);
+    assert.equal(readFileHunks(repo, sha, "file.txt")[0]!.lines[0]!.text, "hello");
+    const site = renderMapSite(map);
+    assert.equal(JSON.parse(site.get(`hunks/${sha}/1.json`)!).diff, "text");
+  });
+});
+
+test("a binary-to-symlink type change has no hunks from either reader", () => {
+  const repo = repository();
+  writeFileSync(join(repo, "asset"), Buffer.from([0, 1, 2, 255])); commit(repo, "binary");
+  unlinkSync(join(repo, "asset")); symlinkSync("destination", join(repo, "asset"));
+  const sha = commit(repo, "replace by a symlink");
+  const change = readHistoryMap(repo).commits[0]!.changes[0]!;
+  assert.deepEqual([change.status, change.binary], ["type-changed", true]);
+  assert.deepEqual(readCommitHunks(repo, sha).get("asset"), []);
+  assert.deepEqual(readFileHunks(repo, sha, "asset"), []);
 });
