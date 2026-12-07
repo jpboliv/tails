@@ -305,7 +305,11 @@ Tails never writes to the repository. To read a map written with `--no-serve` la
 A rerun replaces a Tails map document and a site carrying the `.tails-map-site` marker.
 If an earlier `tails map` wrote a site without this marker, delete that site folder and run again.
 For any other unmarked site, pass `--out <another folder>`. Tails creates its home, maps and
-output folders with mode 0700. A run interrupted during publication can be recovered on the same host.
+output folders with mode 0700. If publication is interrupted, run the same command again.
+On Linux, Tails checks the recorded boot ID, PID namespace and process start time before
+reclaiming a lock or staging folder. On macOS, the recorded host must match and the PID must
+have exited. If Tails cannot verify the owner, its diagnostic names the lock or recovery
+record. Follow the deletion instructions only after all other `tails map` runs have finished.
 
 The `tails.map/1` format is frozen once this branch merges. Tails checks the known fields when
 replacing a map and accepts unknown optional fields.

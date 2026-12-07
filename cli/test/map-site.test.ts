@@ -1,10 +1,10 @@
 // The tails map site: escaping, the hunk file layout, both size caps and how many Git processes it starts.
 import assert from "node:assert/strict";
-import childProcess, { execFileSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { delimiter, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { GitOutputTooLargeError, readCommitHunks, readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
 import * as historyReader from "../src/history-map.js";
@@ -404,23 +404,34 @@ test("the HTML shell accepts navigation and extra styles while preserving report
 
 test("an overflowing commit with 1000 small files uses at most ten diff-tree processes and matches its fitting twin", (t) => {
   const repo = repository();
-  for (let i = 0; i < 1000; i++) writeFileSync(join(repo, `small-${i}`), `small ${i}\n`);
-  writeFileSync(join(repo, "big"), Buffer.alloc(2 << 20, "x"));
+  for (let i = 0; i < 999; i++) writeFileSync(join(repo, `small-${i}`), `small ${i}\n`);
+  writeFileSync(Buffer.concat([Buffer.from(join(repo, "small-")), Buffer.from([0xff])]), "small 999\n");
+  const bigName = Buffer.from([0x62, 0x69, 0x67, 0xfe]);
+  writeFileSync(Buffer.concat([Buffer.from(repo + "/"), bigName]), Buffer.alloc(2 << 20, "x"));
   const twin = commit(repo, "same changes"), expected = renderMapSite(readHistoryMap(repo));
   const blob = plainGit(repo, ["hash-object", "-w", "--stdin"], Buffer.alloc(65 << 20, "x")).toString().trim();
-  git(repo, "update-index", "--cacheinfo", `100644,${blob},big`);
+  plainGit(repo, ["update-index", "-z", "--index-info"], Buffer.concat([Buffer.from(`100644 ${blob}\t`), bigName, Buffer.from([0])]));
   git(repo, "commit", "--amend", "--no-edit", "-q");
-  const map = readHistoryMap(repo), calls: string[][] = [];
+  const map = readHistoryMap(repo), trace = join(tmp(), "git-events");
+  const overflows: string[] = [];
   const original = childProcess.execFileSync;
   const runner = t.mock.method(childProcess, "execFileSync", (cmd: string, args: string[], options: object) => {
-    if (args.includes("diff-tree")) calls.push(args);
-    return Reflect.apply(original, childProcess, [cmd, args, options]);
+    try { return Reflect.apply(original, childProcess, [cmd, args, options]); } catch (e) {
+      if ((args.includes("diff-tree") || args.includes("tails-file-patch")) && (e as NodeJS.ErrnoException).code === "ENOBUFS") {
+        overflows.push(args.at(-1) === "--" ? "whole commit" : "file paths");
+      }
+      throw e;
+    }
   });
   syncBuiltinESMExports();
   let actual;
-  try { actual = renderMapSite(map); } finally { runner.mock.restore(); syncBuiltinESMExports(); }
+  try { actual = withEnv({ GIT_TRACE2_EVENT: trace }, () => renderMapSite(map)); } finally { runner.mock.restore(); syncBuiltinESMExports(); }
+  const events = readFileSync(trace, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+  const calls: string[][] = events.filter((e) => e.event === "start").map((e) => e.argv)
+    .filter((args) => args.includes("diff-tree") || args.includes("tails-file-patch"));
+  assert.deepEqual(overflows, ["whole commit"]);
   assert.ok(calls.length <= 10, `${calls.length} diff-tree processes for 1001 files`);
-  assert.ok(calls.some((args) => args.includes("--no-renames") && args.length > 1000));
+  assert.ok(calls.filter((args) => args.includes("tails-file-patch")).length >= 2, "both the singleton and batch use the Git alias");
   const changes = map.commits[0]!.changes;
   assert.equal(changes.length, 1001);
   changes.forEach((_, i) => {
@@ -429,6 +440,85 @@ test("an overflowing commit with 1000 small files uses at most ten diff-tree pro
     assert.equal(file.replace(map.head, twin), expected.get(hunkPath(twin, i)));
   });
   t.diagnostic(`${calls.length} diff-tree processes for ${changes.length} byte-compared hunk files`);
+});
+
+test("four 20 MiB short-line files and 1000 small files fit a 512 MiB heap with one overflowing patch read", (t) => {
+  const repo = repository();
+  for (let i = 0; i < 1000; i++) writeFileSync(join(repo, `small-${i}`), `small ${i}\n`);
+  const rows = Buffer.alloc(20 << 20, "x\n");
+  for (let i = 0; i < 4; i++) writeFileSync(join(repo, `large-${i}`), rows);
+  commit(repo, "short lines");
+  const probe = fileURLToPath(new URL("./map-overflow-probe.js", import.meta.url));
+  const run = spawnSync(process.execPath, ["--max-old-space-size=512", probe, repo], { encoding: "utf8", cwd: repo });
+  assert.equal(run.status, 0, run.stderr);
+  const result = JSON.parse(run.stdout);
+  t.diagnostic(run.stdout.trim());
+  assert.deepEqual(result.overflows, ["whole commit"]);
+  assert.equal(result.boundedSingles, 4);
+  assert.deepEqual(result.labels, { "too-large": 4, text: 1000 });
+  // All hunk file paths and bytes from 86ec78a, with only the commit ID and size label normalized.
+  assert.equal(result.digest, "f5c556c7aac38f96cb6e7dc4f65a32b19c2102f5ed10db8a8bbbe4428a1e7579");
+});
+
+test("the display limit skips hunk objects for oversized sections in a fitting commit", () => {
+  const repo = repository();
+  writeFileSync(join(repo, "big"), "x\n".repeat(10_000));
+  writeFileSync(join(repo, "small"), "tail\n");
+  commit(repo, "two sections");
+  const map = readHistoryMap(repo), c = map.commits[0]!;
+  const patches = historyReader.readCommitPatch(repo, c, attributesOf(map), { changes: c.changes, fileLimit: 1024 });
+  assert.ok(patches.get("big")!.bytes > 1024);
+  assert.equal(!!patches.get("big")!.hunks, false);
+  assert.deepEqual(patches.get("small")!.hunks, readFileHunks(repo, c.sha, "small", attributesOf(map)));
+});
+
+test("a small edit in two blobs totaling over 1 MiB gets a single bounded read", (t) => {
+  const repo = repository(), common = "row\n".repeat(150_000);
+  writeFileSync(join(repo, "data"), common + "old\n");
+  commit(repo, "old");
+  writeFileSync(join(repo, "data"), common + "new\n");
+  writeFileSync(join(repo, "other"), "small\n");
+  commit(repo, "small edits");
+  const map = readHistoryMap(repo), c = map.commits[0]!, source = attributesOf(map);
+  const expected = readFileHunks(repo, c.sha, "data", source);
+  const original = childProcess.execFileSync, limits: number[] = [];
+  const spy = t.mock.method(childProcess, "execFileSync", (cmd: string, args: string[], options: { maxBuffer: number }) => {
+    if (args.includes("-p") && args.at(-1) === "--") throw Object.assign(new Error("full patch"), { code: "ENOBUFS" });
+    if (args.includes("--diff-filter=M")) limits.push(options.maxBuffer);
+    return Reflect.apply(original, childProcess, [cmd, args, options]);
+  });
+  syncBuiltinESMExports();
+  try {
+    const patches = historyReader.readCommitPatch(repo, c, source, { changes: c.changes, fileLimit: DIFF_LIMIT });
+    assert.deepEqual(patches.get("data")!.hunks, expected);
+    assert.equal(limits.length, 1);
+    assert.ok(limits[0]! >= DIFF_LIMIT && limits[0]! < DIFF_LIMIT + 1024, String(limits));
+  } finally { spy.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("overflow recovery packs patches by estimated bytes before a batch can overflow", (t) => {
+  const repo = repository();
+  for (let i = 0; i < 90; i++) writeFileSync(join(repo, "f" + i), "tiny\n");
+  commit(repo, "one blob shared by ninety files");
+  const map = readHistoryMap(repo), c = map.commits[0]!, source = attributesOf(map);
+  const expected = historyReader.readCommitPatch(repo, c, source);
+  const original = childProcess.execFileSync, batches: number[] = [];
+  const size = 800 << 10;
+  const mock = t.mock.method(childProcess, "execFileSync", (cmd: string, args: string[], options: object) => {
+    if (args.includes("-p")) {
+      const count = args.length - args.indexOf("--") - 1;
+      if (!count) throw Object.assign(new Error("full patch"), { code: "ENOBUFS" });
+      batches.push(count);
+    }
+    const output = Reflect.apply(original, childProcess, [cmd, args, options]) as Buffer;
+    return args.includes("--batch-check=%(objectname) %(objectsize)")
+      ? Buffer.from(output.toString().replace(/ \d+\n/g, ` ${size}\n`)) : output;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(historyReader.readCommitPatch(repo, c, source, { changes: c.changes, fileLimit: DIFF_LIMIT }), expected);
+    assert.ok(batches.length > 1 && batches.every((n) => 2 * n * size < (64 << 20)), String(batches));
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
 
 test("a single mapped commit offers its preceding layout only when its first parent is known", () => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs, { chmodSync, constants, mkdirSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -219,6 +220,7 @@ test("two publishers targeting one output cannot interleave their revisions", ()
   assert.match(String(other.stderr), /another map publication/);
   assert.ok(String(other.stderr).includes(join(out, ".tails-map.lock")));
   assert.match(String(other.stderr), /deleted when no other tails map runs/);
+  assert.ok(String(other.stderr).includes(`rm -r '${join(out, ".tails-map.lock")}'`), String(other.stderr));
   assert.equal(JSON.parse(read(join(out, "map.json"))).head, first);
   assert.ok(read(join(out, "site", "index.html")).includes(first));
   assert.equal(read(join(out, "site", "index.html")).includes(second), false);
@@ -256,6 +258,233 @@ test("site generation completes before taking the publication lock", (t) => {
   try { assert.equal(generate(repo, out).code, 0); } finally { mock.mock.restore(); syncBuiltinESMExports(); }
   assert.deepEqual(seen, [false]);
 });
+
+const cliPath = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+function interruptAt(repo: string, out: string, ref: string, body: string) {
+  const preload = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+    const out = ${JSON.stringify(out)};
+    ${body}
+    syncBuiltinESMExports();`;
+  return spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload), cliPath,
+    "map", "--repo", repo, "--out", out, "--ref", ref, "--no-serve"], { encoding: "utf8", timeout: 15_000 });
+}
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGKILL"] as const) {
+  test(`${signal} during site generation leaves a clean pair on restart`, () => {
+    const { repo, first, second } = fixture(), out = tmp(), reference = tmp();
+    assert.equal(generate(repo, out, first).code, 0);
+    const before = pair(out);
+    const child = interruptAt(repo, out, second, `
+      const open = fs.openSync;
+      fs.openSync = (path, ...args) => {
+        const fd = open(path, ...args);
+        if (String(path).endsWith("/site/index.html")) process.kill(process.pid, "${signal}");
+        return fd;
+      };`);
+    assert.equal(child.signal, signal, child.stderr);
+    if (signal !== "SIGKILL") assert.deepEqual(pair(out), before, "the caught signal removed staging before exit");
+    const next = generate(repo, out, second);
+    assert.equal(next.code, 0, next.stderr);
+    assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+    assert.equal(generate(repo, reference, second).code, 0);
+    assert.deepEqual(pair(out), pair(reference));
+  });
+}
+
+test("SIGKILL just after lock release finds staging already removed", () => {
+  const { repo, first, second } = fixture(), out = tmp();
+  assert.equal(generate(repo, out, first).code, 0);
+  const child = interruptAt(repo, out, second, `
+    const rmdir = fs.rmdirSync;
+    fs.rmdirSync = (path, ...args) => {
+      const result = rmdir(path, ...args);
+      if (String(path).endsWith("/.tails-map.lock")) process.kill(process.pid, "SIGKILL");
+      return result;
+    };`);
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  const atRelease = readdirSync(out).sort();
+  const next = generate(repo, out, second);
+  assert.equal(next.code, 0, next.stderr);
+  assert.deepEqual(atRelease, ["map.json", "site"]);
+  assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+});
+
+test("recovery keeps the installed pair when staging cleanup only partly removed the old site", () => {
+  const { repo, first, second } = fixture(), out = tmp(), reference = tmp();
+  assert.equal(generate(repo, out, first).code, 0);
+  assert.equal(generate(repo, reference, second).code, 0);
+  const child = interruptAt(repo, out, second, `
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (String(to).endsWith("/site")) {
+        const stage = fs.readdirSync(out).find(n => /^\\.tails-map-/.test(n));
+        fs.unlinkSync(out + "/" + stage + "/old-site/index.html");
+        process.kill(process.pid, "SIGKILL");
+      }
+    };`);
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  // Stop the next writer after recovery but before its own first rename.
+  assert.throws(() => mapCommand(repo, { home: out, out, ref: first, serve: false }, {
+    beforeRename() { throw new Error("inspect recovered pair"); },
+  }), /inspect recovered pair/);
+  assert.deepEqual(pair(out), pair(reference));
+});
+
+for (const artifact of ["site", "map.json"]) {
+  test(`an unowned ${artifact} is refused before writing any site file`, (t) => {
+    const { repo } = fixture(), out = tmp();
+    if (artifact === "site") {
+      mkdirSync(join(out, artifact));
+      writeFileSync(join(out, artifact, "mine"), "keep");
+    } else writeFileSync(join(out, artifact), "{}");
+    const original = fs.openSync, writes: string[] = [];
+    const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof original>) => {
+      if (typeof args[1] === "number" && (args[1] & constants.O_CREAT) && String(args[0]).includes("/site/")) writes.push(String(args[0]));
+      return original(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = generate(repo, out);
+      assert.equal(result.code, 2);
+      assert.ok(result.stderr.includes(join(out, artifact)));
+      assert.deepEqual(writes, []);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
+test("the locked ownership check catches a foreign site arriving during generation", (t) => {
+  const { repo } = fixture(), out = tmp(), original = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof original>) => {
+    if (String(args[0]).endsWith("/site/index.html")) {
+      mkdirSync(join(out, "site")); writeFileSync(join(out, "site/mine"), "keep");
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = generate(repo, out);
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /no .tails-map-site marker/);
+    assert.deepEqual([...pair(out)], [["site/mine", "keep"]]);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+function inode(path: string): string {
+  const { dev, ino } = fs.lstatSync(path, { bigint: true });
+  return `${dev}:${ino}`;
+}
+
+function processOwner(pid: number, stage: string) {
+  const linux = process.platform === "linux" ? {
+    bootId: read("/proc/sys/kernel/random/boot_id").trim(), pidNamespace: fs.readlinkSync("/proc/self/ns/pid"),
+    startTime: /^\d+ \(.*\) \S (?:\S+ ){18}(\d+)/s.exec(read("/proc/self/stat"))![1]!,
+  } : { startTime: String(performance.timeOrigin) };
+  return { host: hostname(), platform: process.platform, pid, stage: inode(stage), ...linux };
+}
+
+test("staging and lock owners record the same process identity", () => {
+  const { repo } = fixture(), out = tmp();
+  mapCommand(repo, { home: out, out, serve: false }, { beforeRename() {
+    const lock = join(out, ".tails-map.lock"), [name] = readdirSync(lock);
+    const stage = join(out, name!), marker = join(stage, "owner.json");
+    assert.ok(fs.existsSync(marker), "staging owner missing");
+    const owner = JSON.parse(read(marker));
+    assert.deepEqual(owner, processOwner(process.pid, stage));
+    const { fresh, ...token } = JSON.parse(read(join(lock, name!)));
+    assert.ok(fresh.site && fresh["map.json"]);
+    assert.deepEqual(token, owner);
+  } });
+});
+
+for (const field of ["bootId", "pidNamespace", "startTime"] as const) {
+  test(`Linux refuses a dead PID with an unverifiable ${field}`, { skip: process.platform !== "linux" }, () => {
+    const { repo } = fixture(), out = tmp(), name = ".tails-map-AbCd12", stage = join(out, name), lock = join(out, ".tails-map.lock");
+    mkdirSync(lock); mkdirSync(stage);
+    const pid = spawnSync(process.execPath, ["-e", ""]).pid;
+    const owner = { ...processOwner(pid, stage), [field]: field === "startTime" ? undefined : "different" };
+    const token = { ...owner, fresh: { "map.json": "1:2", site: "1:3" } };
+    writeFileSync(join(lock, name), JSON.stringify(token));
+    writeFileSync(join(stage, "owner.json"), JSON.stringify(owner));
+    const before = pair(out), result = generate(repo, out);
+    assert.equal(result.code, 2, result.stdout);
+    assert.ok(result.stderr.includes(lock));
+    assert.deepEqual(pair(out), before);
+  });
+}
+
+test("Linux recovers a reused PID only when the recorded start time differs", { skip: process.platform !== "linux" }, () => {
+  const { repo } = fixture(), out = tmp(), name = ".tails-map-GhIj34", stage = join(out, name), lock = join(out, ".tails-map.lock");
+  mkdirSync(lock); mkdirSync(stage);
+  const owner = { ...processOwner(process.pid, stage), startTime: "0" };
+  writeFileSync(join(lock, name), JSON.stringify({ ...owner, fresh: { "map.json": "1:2", site: "1:3" } }));
+  const result = generate(repo, out);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(readdirSync(out).sort(), ["map.json", "site"]);
+});
+
+test("macOS records its own start and defers recovery of a live PID with a different timestamp", () => {
+  const { repo } = fixture(), out = tmp(), lock = join(out, ".tails-map.lock");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    mapCommand(repo, { home: out, out, serve: false }, { beforeRename() {
+      const name = readdirSync(lock)[0]!;
+      assert.deepEqual(JSON.parse(read(join(out, name, "owner.json"))), processOwner(process.pid, join(out, name)));
+    } });
+    const name = ".tails-map-AbCd12", stage = join(out, name);
+    mkdirSync(lock); mkdirSync(stage);
+    writeFileSync(join(lock, name), JSON.stringify({ ...processOwner(process.pid, stage),
+      startTime: "0", fresh: { "map.json": "1:2", site: "1:3" } }));
+    const before = pair(out), result = generate(repo, out);
+    assert.equal(result.code, 2, result.stdout);
+    assert.ok(result.stderr.includes(lock));
+    assert.deepEqual(pair(out), before);
+  } finally { Object.defineProperty(process, "platform", platform); }
+});
+
+test("the locked staging sweep removes only directories of verified dead owners", () => {
+  const { repo } = fixture(), out = tmp(), dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const cases = ["dead", "live", "foreign", "unmarked", "wrong-inode"] as const;
+  const keep: string[] = [];
+  for (const [i, kind] of cases.entries()) {
+    const name = ".tails-map-stage" + i, stage = join(out, name);
+    mkdirSync(stage);
+    const owner = processOwner(kind === "live" ? process.pid : dead, stage);
+    if (kind === "foreign") owner.host += "-remote";
+    if (kind === "wrong-inode") owner.stage = "0:0";
+    if (kind !== "unmarked") writeFileSync(join(stage, "owner.json"), JSON.stringify(owner));
+    if (kind !== "dead") keep.push(name);
+  }
+  const result = generate(repo, out);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(readdirSync(out).sort(), [...keep, "map.json", "site"].sort());
+});
+
+for (const kind of ["truncated", "non-file", "changed stage", "symlink stage", "unverified owner", "occupied backup", "occupied stage"]) {
+  test(`the ${kind} recovery record names both paths and the safe deletion condition`, () => {
+    const { repo } = fixture(), out = tmp(), name = ".tails-map-AbCd12", stage = join(out, name);
+    const journal = join(out, ".tails-map.recover-" + name);
+    assert.equal(generate(repo, out).code, 0);
+    if (kind === "symlink stage") symlinkSync(tmp(), stage); else mkdirSync(stage);
+    const owner = processOwner(spawnSync(process.execPath, ["-e", ""]).pid, stage);
+    const fresh = { "map.json": "1:2", site: "1:3" };
+    if (kind === "changed stage") owner.stage = "0:0";
+    if (kind === "unverified owner") owner.host += "-foreign";
+    if (kind === "occupied backup") writeFileSync(join(stage, "old-map.json"), "backup");
+    if (kind === "occupied stage") {
+      fresh["map.json"] = inode(join(out, "map.json"));
+      writeFileSync(join(stage, "map.json"), "mine");
+    }
+    if (kind === "non-file") mkdirSync(journal);
+    else writeFileSync(journal, kind === "truncated" ? "{" : JSON.stringify({ ...owner, fresh }));
+    const before = pair(out), result = generate(repo, out);
+    assert.equal(result.code, 2, result.stdout);
+    for (const path of [journal, stage]) assert.ok(result.stderr.includes(path), result.stderr);
+    assert.match(result.stderr, /both can be deleted when no other tails map runs/i);
+    assert.deepEqual(pair(out), before);
+  });
+}
 
 test("an unmarked default site gives the upgrade path and preserves its contents", () => {
   const { repo } = fixture(), home = tmp();

@@ -261,28 +261,32 @@ function sourceHtml(map: HistoryMap, c: MapCommit, ch: MapChange, index: number,
   return mapPage({ path, title: `${file} before ${c.sha.slice(0, 7)}`, source: sourceLabel(map), body: `${crumbs}\n${head}\n${content}` });
 }
 
-/** Writes the site through `emit`, one file at a time: index.html, the hunk files, then the source pages. */
-export function writeMapSite(map: HistoryMap, emit: (path: string, content: string) => void, options: MapSiteOptions = {}): void {
+/** Yield complete files so the CLI can service interrupts between writes. */
+export function* mapSiteFiles(map: HistoryMap, options: MapSiteOptions = {}): Generator<[string, string]> {
   const attributes = { tip: map.head, unavailable: map.attributes?.repository === "unavailable" };
   const git = options.git ?? gitIn(map.repository);
-  emit("index.html", indexHtml(map));
+  yield ["index.html", indexHtml(map)];
   const wanted: { c: MapCommit; ch: MapChange; index: number; oldBlob: string; gitlink: boolean }[] = [];
   for (const c of map.commits) {
     if (c.firstParentMissing || !c.changes.length) continue;
     const patches = options.readPatch?.(c.sha) ?? readCommitPatch(map.repository, c, attributes, { changes: c.changes, fileLimit: DIFF_LIMIT });
-    c.changes.forEach((ch, index) => {
+    for (const [index, ch] of c.changes.entries()) {
       const patch = patches.get(ch.path);
       if (!patch) throw new TailsInputError(`${c.sha}: missing patch record for ${ch.path}`);
       const file = hunkFile(c, ch, index, patch);
-      emit(hunkPath(c.sha, index), JSON.stringify(file));
+      yield [hunkPath(c.sha, index), JSON.stringify(file)];
       if (file.source) wanted.push({ c, ch, index, oldBlob: patch.oldBlob, gitlink: patch.oldMode === "160000" });
-    });
+    }
   }
   const versions = readVersions(git, [...new Set(wanted.filter((w) => !w.gitlink).map((w) => w.oldBlob))]);
   for (const { c, ch, index, oldBlob, gitlink } of wanted) {
     const version: Version = gitlink ? { kind: "text", text: `Subproject commit ${oldBlob}\n` } : versions.get(oldBlob)!;
-    emit(sourcePath(c.sha, index), sourceHtml(map, c, ch, index, version));
+    yield [sourcePath(c.sha, index), sourceHtml(map, c, ch, index, version)];
   }
+}
+
+export function writeMapSite(map: HistoryMap, emit: (path: string, content: string) => void, options: MapSiteOptions = {}): void {
+  for (const [path, content] of mapSiteFiles(map, options)) emit(path, content);
 }
 
 /** The whole site in memory, page path to content. */

@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
-  readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, type BigIntStats,
+  readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, type BigIntStats,
 } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readHistoryMap, type HistoryMap } from "./history-map.js";
-import { writeMapSite } from "./map-site.js";
+import { setImmediate as yieldToSignals } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { mapSiteFiles } from "./map-site.js";
 import { TailsInputError } from "./model.js";
 import { serveAndOpen } from "./serve-open.js";
 import { toJson } from "./util.js";
@@ -112,7 +114,7 @@ function ownedMap(path: string): boolean {
   } catch { return false; }
 }
 
-function ownedOutput(dir: string, name: string): BigIntStats | undefined {
+function ownedOutput(dir: string, name: string, precheck = false): BigIntStats | undefined {
   const path = join(dir, name);
   const old = entry(path);
   if (!old) return undefined;
@@ -120,6 +122,8 @@ function ownedOutput(dir: string, name: string): BigIntStats | undefined {
     ? old.isDirectory() && (!readdirSync(path).length || readRegular(join(path, MARKER)) === MARKER_TEXT)
     : ownedMap(path);
   if (!owned) {
+    // A competing publisher may have moved this entry during the unlocked pre-check.
+    if (precheck && !same(old, entry(path))) return undefined;
     if (name === "site" && old.isDirectory() && !entry(join(path, MARKER))) {
       throw new TailsInputError(`${path} has no .tails-map-site marker. If an earlier tails map wrote it, delete it and run again; otherwise pass --out <another folder>.`);
     }
@@ -162,35 +166,78 @@ const ARTIFACTS = ["map.json", "site"] as const;
 const LOCK = ".tails-map.lock";
 const RECOVERY = ".tails-map.recover-";
 const STAGE_NAME = /^\.tails-map-[a-zA-Z0-9]{6}$/;
+const OWNER = "owner.json";
 const identity = (st: BigIntStats | undefined) => st && `${st.dev}:${st.ino}`;
 const errorCode = (e: unknown) => (e as NodeJS.ErrnoException).code;
 
-function readOwner(path: string) {
+interface Owner {
+  host: string; pid: number; stage: string;
+  platform?: string; bootId?: string; pidNamespace?: string; startTime?: string;
+}
+type Transaction = Owner & { fresh: Record<typeof ARTIFACTS[number], string> };
+const inodeId = (v: unknown): v is string => typeof v === "string" && /^\d+:\d+$/.test(v);
+
+// Field 22 follows the command in parentheses, which may contain spaces and closing parentheses.
+function startTime(pid: number): string | undefined {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+}
+
+function stageOwner(stage: Directory): Owner {
+  const owner: Owner = { host: hostname(), pid: process.pid, platform: process.platform, stage: identity(stage.id)! };
+  if (process.platform === "linux") {
+    try {
+      owner.bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      owner.pidNamespace = readlinkSync("/proc/self/ns/pid");
+      owner.startTime = startTime(process.pid);
+    } catch { /* Without procfs this run can publish, but its death cannot be verified. */ }
+  } else if (process.platform === "darwin") {
+    // macOS exposes our own start timestamp, but no start token for an arbitrary PID in Node.
+    owner.startTime = String(performance.timeOrigin);
+  }
+  return owner;
+}
+
+function readOwner(path: string): (Owner & { fresh?: Transaction["fresh"] }) | undefined {
   const text = readRegular(path);
   if (!text) return;
   let owner: unknown;
   try { owner = JSON.parse(text); } catch { return; }
   if (!record(owner) || typeof owner.host !== "string" || typeof owner.pid !== "number" || !Number.isSafeInteger(owner.pid) ||
-      owner.pid <= 0 || typeof owner.stage !== "string" || !record(owner.fresh)) return;
-  const file = owner.fresh["map.json"], site = owner.fresh.site;
-  if (typeof file !== "string" || typeof site !== "string") return;
-  return { host: owner.host, pid: owner.pid, stage: owner.stage, fresh: { "map.json": file, site } };
+      owner.pid <= 0 || !inodeId(owner.stage)) return;
+  const { host, pid, stage } = owner;
+  const result: Owner & { fresh?: Transaction["fresh"] } = { host, pid, stage };
+  for (const key of ["platform", "bootId", "pidNamespace", "startTime"] as const) {
+    if (typeof owner[key] === "string") result[key] = owner[key];
+  }
+  if (record(owner.fresh) && inodeId(owner.fresh["map.json"]) && inodeId(owner.fresh.site)) {
+    result.fresh = { "map.json": owner.fresh["map.json"], site: owner.fresh.site };
+  }
+  return result;
 }
 
-function exitedHere(owner: NonNullable<ReturnType<typeof readOwner>>): boolean {
-  if (owner.host !== hostname()) return false;
-  try { process.kill(owner.pid, 0); return false; } catch (e) { return errorCode(e) === "ESRCH"; }
+function exitedHere(owner: Owner, self: Owner): boolean {
+  if (owner.host !== self.host || owner.platform !== self.platform) return false;
+  if (self.platform === "linux" && (!owner.bootId || owner.bootId !== self.bootId ||
+      !owner.pidNamespace || owner.pidNamespace !== self.pidNamespace || !owner.startTime || !/^\d+$/.test(owner.startTime))) return false;
+  try { process.kill(owner.pid, 0); } catch (e) { return errorCode(e) === "ESRCH"; }
+  if (self.platform !== "linux") return false;
+  try {
+    const now = startTime(owner.pid);
+    return !!now && /^\d+$/.test(now) && now !== owner.startTime;
+  } catch { return false; }
 }
 
 /** A nonempty lock directory cannot be replaced by rename. Only the dead owner's unique
  * entry can be retired, even if two processes observe the same death and one arrives late. */
-function takeLock(out: Directory, stage: Directory): () => void {
+function takeLock(out: Directory, stage: Directory, self: Owner): () => void {
   const name = basename(stage.path), prepared = join(stage.access(), "lock");
   mkdirSync(prepared, { mode: 0o700 });
   const fresh = Object.fromEntries(ARTIFACTS.map((a) => [a, identity(entry(join(stage.access(), a)))]));
-  writeNew(join(prepared, name), JSON.stringify({ pid: process.pid, host: hostname(), stage: identity(stage.id), fresh }));
+  writeNew(join(prepared, name), JSON.stringify({ ...self, fresh }));
   const lock = join(out.access(), LOCK);
-  const busy = () => new TailsInputError(`another map publication holds ${join(out.path, LOCK)}. It can be deleted when no other tails map runs.`);
+  const lockPath = join(out.path, LOCK);
+  const busy = () => new TailsInputError(`another map publication holds ${lockPath}. The lock folder can be deleted when no other tails map runs. Run rm -r '${lockPath.replaceAll("'", "'\\''")}'.`);
   for (;;) {
     try { renameSync(prepared, lock); break; } catch (e) {
       if (!["EEXIST", "ENOTEMPTY", "ENOTDIR"].includes(errorCode(e) ?? "")) throw e;
@@ -204,7 +251,7 @@ function takeLock(out: Directory, stage: Directory): () => void {
       const old = entries[0]!;
       if (entries.length !== 1 || !STAGE_NAME.test(old)) throw busy();
       const token = join(lock, old), owner = readOwner(token);
-      if (!owner || !exitedHere(owner)) {
+      if (!owner?.fresh || !exitedHere(owner, self)) {
         if (!entry(token)) continue;
         throw busy();
       }
@@ -231,41 +278,66 @@ function takeLock(out: Directory, stage: Directory): () => void {
   };
 }
 
-/** The next lock holder rolls back interrupted renames before inspecting the previous pair.
- * The journal survives a second interruption. A new file is moved only by its recorded inode. */
-function recoverInterrupted(out: Directory, repo: string): void {
+/** Once both new artifacts are live, removal of the backups may already have started. */
+function recoverInterrupted(out: Directory, repo: string, self: Owner): void {
   for (const journal of readdirSync(out.access())) {
     if (!journal.startsWith(RECOVERY)) continue;
     const name = journal.slice(RECOVERY.length);
     if (!STAGE_NAME.test(name)) continue;
     const receipt = join(out.access(), journal);
-    const owner = readOwner(receipt);
-    if (!owner) continue;
     const path = join(out.location(), name);
-    if (entry(path)) {
-      const stage = pin(path, repo);
-      try {
-        if (owner.stage !== identity(stage.id)) throw new TailsInputError(`${path}: interrupted staging directory changed`);
-        for (const artifact of ARTIFACTS) {
-          const saved = join(stage.access(), artifact), live = join(out.access(), artifact);
-          const backup = join(stage.access(), "old-" + artifact);
-          if (identity(entry(live)) === owner.fresh[artifact]) {
-            if (entry(saved)) throw new TailsInputError(`${saved}: interrupted map output changed`);
-            renameSync(live, saved);
+    try {
+      const owner = readOwner(receipt);
+      if (!owner?.fresh) throw new Error("unreadable recovery record");
+      if (!exitedHere(owner, self)) throw new Error("cannot confirm the recorded owner has exited here");
+      const fresh = owner.fresh;
+      if (entry(path)) {
+        const stage = pin(path, repo);
+        try {
+          if (owner.stage !== identity(stage.id)) throw new Error("interrupted staging directory changed");
+          const installed = ARTIFACTS.every((a) => identity(entry(join(out.access(), a))) === fresh[a]);
+          if (!installed) {
+            for (const artifact of ARTIFACTS) {
+              const saved = join(stage.access(), artifact), live = join(out.access(), artifact);
+              const backup = join(stage.access(), "old-" + artifact);
+              if (identity(entry(live)) === fresh[artifact]) {
+                if (entry(saved)) throw new Error(`interrupted ${artifact} changed`);
+                renameSync(live, saved);
+              }
+              if (entry(backup)) {
+                if (entry(live)) throw new Error(`cannot restore interrupted ${artifact}`);
+                renameSync(backup, live);
+              }
+            }
           }
-          if (entry(backup)) {
-            if (entry(live)) throw new TailsInputError(`${live}: cannot restore interrupted map output`);
-            renameSync(backup, live);
-          }
-        }
-        rmSync(stage.location(), { recursive: true });
-      } finally { stage.close(); }
+          rmSync(stage.location(), { recursive: true });
+        } finally { stage.close(); }
+      }
+      unlinkSync(receipt);
+    } catch (e) {
+      throw new TailsInputError(`Recovery record ${join(out.path, journal)} for staging folder ${path}: ${(e as Error).message}. Both can be deleted when no other tails map runs.`);
     }
-    unlinkSync(receipt);
   }
 }
 
-function publish(map: HistoryMap, out: Directory, stage: Directory, requested: string, hooks: PublishHooks): void {
+/** Other publishers can still be building. Only retire a marked directory of a proven dead owner. */
+function cleanAbandoned(out: Directory, repo: string, self: Owner): void {
+  for (const name of readdirSync(out.access())) {
+    if (!STAGE_NAME.test(name) || entry(join(out.access(), RECOVERY + name))) continue;
+    const path = join(out.location(), name);
+    const id = entry(path);
+    if (!id?.isDirectory() || identity(id) === self.stage) continue;
+    let owner;
+    try { owner = readOwner(join(path, OWNER)); } catch { continue; } // Unverified sibling, possibly mid-cleanup.
+    if (!owner || owner.stage !== identity(id) || !exitedHere(owner, self)) continue;
+    const stage = pin(path, repo);
+    try {
+      if (same(stage.id, id)) rmSync(stage.location(), { recursive: true });
+    } finally { stage.close(); }
+  }
+}
+
+function* publish(map: HistoryMap, out: Directory, stage: Directory, requested: string, hooks: PublishHooks): Generator<void> {
   const verify = () => {
     if (!same(statSync(requested, { bigint: true, throwIfNoEntry: false }), out.id)) {
       throw new TailsInputError(`${requested}: output directory changed during publication`);
@@ -290,18 +362,22 @@ function publish(map: HistoryMap, out: Directory, stage: Directory, requested: s
 
   let keepBackups = false, release: (() => void) | undefined;
   try {
-    verify();
     const staging = stage.access();
+    const self = stageOwner(stage);
+    writeNew(join(staging, OWNER), JSON.stringify(self));
+    verify();
     mkdirSync(join(staging, "site"), { mode: 0o700 });
     writeNew(join(staging, "site", MARKER), MARKER_TEXT);
-    writeMapSite(map, (name, content) => {
+    for (const [name, content] of mapSiteFiles(map)) {
       const path = join(stage.access(), "site", name);
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeNew(path, content);
-    });
+      yield;
+    }
     writeNew(join(stage.access(), "map.json"), toJson(map));
-    release = takeLock(out, stage);
-    recoverInterrupted(out, map.repository);
+    release = takeLock(out, stage, self);
+    recoverInterrupted(out, map.repository, self);
+    cleanAbandoned(out, map.repository, self);
     verify();
     const previous = ARTIFACTS.map((name) => ({ name, id: ownedOutput(out.location(), name) }));
     const fresh = ARTIFACTS.map((name) => ({ name, id: entry(join(staging, name))! }));
@@ -321,13 +397,14 @@ function publish(map: HistoryMap, out: Directory, stage: Directory, requested: s
     throw e;
   } finally {
     // lstat identifies the original staging directory; a replacement link or directory is never removed.
-    try { release?.(); } finally {
-      if (!keepBackups) rmSync(stage.location(true), { recursive: true });
+    if (!keepBackups) {
+      rmSync(stage.location(true), { recursive: true });
+      release?.();
     }
   }
 }
 
-function writePair(map: HistoryMap, requested: string, hooks: PublishHooks): void {
+function* writePair(map: HistoryMap, requested: string, hooks: PublishHooks): Generator<void, void> {
   outside(map.repository, requested, requested);
   const real = physicalPath(requested);
   outside(map.repository, requested, real);
@@ -340,9 +417,15 @@ function writePair(map: HistoryMap, requested: string, hooks: PublishHooks): voi
   mkdirSync(real, { recursive: true, mode: 0o700 });
   const out = pin(real, map.repository);
   try {
+    // Fail before rendering a site. Publication checks both artifacts again under its lock.
+    for (const artifact of ARTIFACTS) {
+      try { ownedOutput(out.location(), artifact, true); } catch (e) {
+        if (errorCode(e) !== "ENOENT") throw e;
+      }
+    }
     const name = basename(mkdtempSync(join(out.access(), ".tails-map-")));
     const stage = pin(join(real, name), map.repository, () => out.location(true));
-    try { publish(map, out, stage, requested, hooks); } finally { stage.close(); }
+    try { yield* publish(map, out, stage, requested, hooks); } finally { stage.close(); }
   } finally { out.close(); }
 }
 
@@ -355,6 +438,32 @@ export interface MapOptions {
   readonly serve?: boolean;
   readonly open?: boolean;
   readonly port?: number;
+}
+
+// Embedded callers own their process's signal handlers and can consume the writer
+// synchronously. The executable yields between site files and unwinds the writer before exiting.
+const cliEntry = fileURLToPath(new URL("./cli.js", import.meta.url));
+const executable = process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(process.argv[1]) === cliEntry;
+
+async function writeInterruptibly(writer: Generator<void, void>): Promise<boolean> {
+  let signal: NodeJS.Signals | undefined;
+  const interrupt = () => { signal = "SIGINT"; };
+  const terminate = () => { signal = "SIGTERM"; };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  try {
+    for (const _ of writer) {
+      await yieldToSignals();
+      if (signal) break;
+    }
+    // A signal can also arrive during the final synchronous renames and staging removal.
+    await yieldToSignals();
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+    if (signal) process.kill(process.pid, signal);
+  }
+  return !signal;
 }
 
 /** Writes map.json and site/. With `serve: false` it finishes at once; otherwise it serves the site, like `tails feature`. */
@@ -371,14 +480,18 @@ export function mapCommand(root: string, options: MapOptions, hooks: PublishHook
   const out = resolve(options.out ?? join(options.home, "maps", `${basename(map.repository)}-${digest}`));
   const file = join(out, "map.json");
   const site = join(out, "site");
-  try {
-    writePair(map, out, hooks);
-  } catch (e) {
+  const failed = (e: unknown): never => {
     if (e instanceof TailsInputError) throw e;
     throw new TailsInputError(`${out}: cannot write map.json there (${(e as Error).message}); choose another --out`);
-  }
-  console.log(file);
-  console.log(join(site, "index.html"));
-  if (options.serve === false) return 0;
-  return serveAndOpen(site, options.port ?? 4173, options.open ?? true, "tails map").then(() => 0);
+  };
+  const ready = () => {
+    console.log(file);
+    console.log(join(site, "index.html"));
+    if (options.serve === false) return 0;
+    return serveAndOpen(site, options.port ?? 4173, options.open ?? true, "tails map").then(() => 0);
+  };
+  const writer = writePair(map, out, hooks);
+  if (executable) return writeInterruptibly(writer).then((written) => written ? ready() : 1, failed);
+  try { for (const _ of writer) { /* Synchronous caller. */ } } catch (e) { failed(e); }
+  return ready();
 }

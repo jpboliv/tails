@@ -224,8 +224,13 @@ test("the mapped tip governs two checkouts despite dirty, personal and system at
     const out = tmp(), r = cli("map", "--repo", checkout, "--ref", tip, "--out", out, "--no-serve");
     assert.equal(r.code, 0, r.stderr);
     const json = read(join(out, "map.json")), parsed: HistoryMap = JSON.parse(json);
-    return { json, parsed, hunks: parsed.commits.map((c) => c.changes.map((_, i) =>
-      read(join(out, "site", "hunks", c.sha, i + ".json")))) };
+    const hunks = parsed.commits.map((c) => c.changes.map((ch, i) => {
+      const site = read(join(out, "site", "hunks", c.sha, i + ".json"));
+      const api = readFileHunks(checkout, c.sha, ch.path, attributesOf(parsed));
+      assert.deepEqual(api, JSON.parse(site).hunks ?? [], ch.path);
+      return { site, api };
+    }));
+    return { json, parsed, hunks };
   }
   git(repo, "clone", "-q", "--local", repo, checkout);
   const reference = capture();
