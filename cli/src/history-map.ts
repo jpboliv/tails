@@ -1,4 +1,5 @@
 // Local, first-parent Git history. No spec documents or working-tree files are read.
+import { isUtf8 } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
@@ -33,24 +34,83 @@ export interface HistoryMap {
   files: { path: string; status: "present" | "deleted" }[];
 }
 
-function git(root: string, args: string[]): string {
+/**
+ * F4: everything that keeps the user's Git configuration out of what Tails parses, in one place.
+ * Each value is Git's default; a `-c` value outranks config files and GIT_CONFIG_* variables.
+ * Checked and not pinned: diff.noprefix and diff.mnemonicPrefix (diff-tree ignores them, and Tails
+ * never reads the a/ and b/ prefixes), color.ui (--no-color) and core.quotePath (-z output is
+ * never quoted, and Tails reads no path from a patch).
+ */
+const PINS = {
+  config: [
+    "diff.algorithm=myers", // git log line counts follow it
+    "diff.indentHeuristic=true", // where diff-tree puts a hunk line that could slide
+    "diff.renameLimit=1000", // which changes count as renames and copies
+    "diff.suppressBlankEmpty=false", // a blank context line keeps its leading space
+    "diff.orderFile=/dev/null", // git log lists changes in tree order
+    "i18n.logOutputEncoding=UTF-8", // the bytes of author names and subjects
+  ].flatMap((setting) => ["-c", setting]),
+  /** Every diff: no external diff program, no textconv filter, no color. */
+  diff: ["--no-ext-diff", "--no-textconv", "--no-color"],
+  /** git log: no signature check text between the records. */
+  log: ["--no-show-signature"],
+  /** GIT_DIFF_OPTS outranks --unified, so Git does not receive it. */
+  env: { GIT_DIFF_OPTS: undefined },
+};
+/** Rename and copy detection, the same for the map and its hunks. */
+const RENAMES = ["-M", "-C"];
+
+/** Run Git with the pins. Output stays bytes, because paths need not be UTF-8 (F6). */
+function run(root: string, args: string[]): Buffer {
+  return execFileSync("git", [...PINS.config, "--literal-pathspecs", "-C", root, ...args], {
+    stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20,
+    // Partial clones must not fetch objects as a side effect of reading a map.
+    env: { ...process.env, ...PINS.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
+  });
+}
+
+function git(root: string, args: string[]): Buffer {
   try {
-    return execFileSync("git", ["--literal-pathspecs", "-C", root, ...args], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20,
-      // Partial clones must not fetch objects as a side effect of reading a map.
-      env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
-    });
+    return run(root, args);
   } catch (e) {
-    const error = e as { stderr?: string };
-    throw new TailsInputError(`${root}: git ${args[0]} failed: ${error.stderr?.trim() || String(e)}`);
+    const stderr = (e as { stderr?: Buffer }).stderr?.toString("utf8").trim() || String(e);
+    throw new TailsInputError(`${root}: ${missingObjects(root, stderr) ?? `git ${args[0]} failed: ${stderr}`}`);
   }
+}
+
+const text = (root: string, args: string[]): string => git(root, args).toString("utf8");
+
+/** F7: in a partial clone, name the clone and the objects that are not local, not Git's raw error. */
+function missingObjects(root: string, stderr: string): string | undefined {
+  const objects = [...new Set(stderr.match(/\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b/g) ?? [])];
+  const remote = objects.length ? promisorRemote(root) : undefined;
+  if (remote === undefined) return undefined;
+  return `this is a partial clone of promisor remote "${remote}", and ${objects.length === 1 ? `object ${objects[0]} is` : `objects ${objects.join(", ")} are`} ` +
+    "not local. tails map never fetches objects: fetch them first, or map a full clone.";
+}
+
+/** The remote a partial clone promises objects from: `remote.<name>.promisor`, or the older `extensions.partialClone`. */
+function promisorRemote(root: string): string | undefined {
+  let config: string;
+  try {
+    config = execFileSync("git", ["-C", root, "config", "--get-regexp", "^(remote\\..*\\.promisor|extensions\\.partialclone)$"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return undefined;
+  }
+  for (const line of config.split("\n")) {
+    const space = line.indexOf(" ");
+    const key = line.slice(0, space), value = line.slice(space + 1);
+    if (key === "extensions.partialclone") return value;
+    if (space > 0 && /^(true|yes|on|1)$/i.test(value)) return key.slice("remote.".length, -".promisor".length);
+  }
+  return undefined;
 }
 
 function repositoryPath(input: string): string {
   try {
     const root = resolve(input);
-    const bare = git(root, ["rev-parse", "--is-bare-repository"]).trim() === "true";
-    return realpathSync(git(root, ["rev-parse", bare ? "--absolute-git-dir" : "--show-toplevel"]).trim());
+    const bare = text(root, ["rev-parse", "--is-bare-repository"]).trim() === "true";
+    return realpathSync(text(root, ["rev-parse", bare ? "--absolute-git-dir" : "--show-toplevel"]).trim());
   } catch {
     throw new TailsInputError(`${input}: not a Git repository`);
   }
@@ -58,18 +118,73 @@ function repositoryPath(input: string): string {
 
 function resolveCommit(root: string, ref: string): string {
   try {
-    return git(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
+    return text(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
   } catch {
-    throw new TailsInputError(`${root}: unknown ref "${ref}"`);
+    // F9: in a new repository, or on an orphan branch, HEAD names a branch that has no commits yet.
+    const branch = ref === "HEAD" ? unbornBranch(root) : undefined;
+    throw new TailsInputError(branch ? `${root}: no commits yet on branch "${branch}"; there is no history to map` : `${root}: unknown ref "${ref}"`);
   }
 }
 
+function unbornBranch(root: string): string | undefined {
+  try {
+    return run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]).toString("utf8").trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The parents a commit object names. Git hides a shallow boundary's parents from rev-parse and log. */
+function storedParents(root: string, sha: string): string[] {
+  const headers = text(root, ["cat-file", "commit", sha]).split("\n\n", 1)[0]!;
+  return [...headers.matchAll(/^parent ([0-9a-f]+)$/gm)].map((m) => m[1]!);
+}
+
+function hasCommit(root: string, sha: string): boolean {
+  try {
+    run(root, ["cat-file", "-e", `${sha}^{commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const NUL = 0x00, TAB = 0x09, NEWLINE = 0x0a, QUOTE = 0x22, COLON = 0x3a;
+const COMMIT = Buffer.from("COMMIT");
+const C_ESCAPES: Record<number, string> = { 0x07: "a", 0x08: "b", 0x09: "t", 0x0a: "n", 0x0b: "v", 0x0c: "f", 0x0d: "r", 0x22: '"', 0x5c: "\\" };
+
+/**
+ * F6: a Git path as text. A UTF-8 path stays as it is. A path that is not UTF-8, or that starts with a
+ * double quote, is written in Git's C-style quoting (as with core.quotePath=true), quotes included,
+ * so that every path keeps a distinct name that maps back to its bytes.
+ */
+function pathText(bytes: Buffer): string {
+  if (bytes[0] !== QUOTE && isUtf8(bytes)) return bytes.toString("utf8");
+  let quoted = '"';
+  for (const byte of bytes) {
+    const escape = C_ESCAPES[byte];
+    quoted += escape ? `\\${escape}` : byte < 0x20 || byte >= 0x7f ? `\\${byte.toString(8).padStart(3, "0")}` : String.fromCharCode(byte);
+  }
+  return `${quoted}"`;
+}
+
+/** Split -z output into its byte fields. */
+function fields(output: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  let start = 0;
+  for (let end = output.indexOf(NUL); end !== -1; end = output.indexOf(NUL, start)) {
+    out.push(output.subarray(start, end));
+    start = end + 1;
+  }
+  out.push(output.subarray(start));
+  return out;
+}
+
 const STATUSES: Record<string, ChangeStatus> = { A: "added", M: "modified", D: "deleted", R: "renamed", C: "copied", T: "type-changed" };
-const DIFF_OPTIONS = ["--no-ext-diff", "--no-textconv", "--no-color", "-M", "-C"];
 
 /** Consume NUL-delimited raw records and numstats, never splitting or trimming a path. */
-function parseLog(output: string): MapCommit[] {
-  const tokens = output.split("\0");
+function parseLog(output: Buffer): MapCommit[] {
+  const tokens = fields(output);
   const commits: MapCommit[] = [];
   let commit: MapCommit | undefined;
   let statIndex = 0;
@@ -77,40 +192,47 @@ function parseLog(output: string): MapCommit[] {
     if (commit && statIndex !== commit.changes.length) throw new TailsInputError("git log: incomplete change statistics");
   };
   for (let i = 0; i < tokens.length;) {
-    const token = tokens[i++]!.replace(/^\n+/, "");
-    if (!token) continue;
-    if (token === "COMMIT") {
+    let token = tokens[i++]!;
+    let skip = 0;
+    while (token[skip] === NEWLINE) skip++;
+    token = token.subarray(skip);
+    if (!token.length) continue;
+    if (token.equals(COMMIT)) {
       complete();
-      const sha = tokens[i++]!;
-      const parents = tokens[i++]!;
+      const sha = tokens[i++]!.toString();
+      const parents = tokens[i++]!.toString();
       commit = {
-        id: sha, sha, parents: parents ? parents.split(" ") : [], author: tokens[i++]!,
-        authorDate: tokens[i++]!, subject: tokens[i++]!, firstParentMissing: false, changes: [],
+        id: sha, sha, parents: parents ? parents.split(" ") : [], author: tokens[i++]!.toString(),
+        authorDate: tokens[i++]!.toString(), subject: tokens[i++]!.toString(), firstParentMissing: false, changes: [],
       };
       commits.push(commit);
       statIndex = 0;
       continue;
     }
     if (!commit) throw new TailsInputError("git log: missing commit header");
-    if (token.startsWith(":")) {
-      const code = token.split(" ").at(-1)![0]!;
+    if (token[0] === COLON) {
+      const code = token.toString().split(" ").at(-1)![0]!;
       const status = STATUSES[code];
       if (!status) throw new TailsInputError(`git log: unsupported change status ${code}`);
-      const firstPath = tokens[i++]!;
+      const firstPath = pathText(tokens[i++]!);
       const oldPath = code === "R" || code === "C" ? firstPath : undefined;
-      const path = oldPath === undefined ? firstPath : tokens[i++]!;
+      const path = oldPath === undefined ? firstPath : pathText(tokens[i++]!);
       commit.changes.push({ id: `${commit.sha}:${path}`, status, path, ...(oldPath === undefined ? {} : { oldPath }), binary: false });
       continue;
     }
-    const stat = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(token);
-    if (!stat) throw new TailsInputError("git log: invalid change statistics");
-    let path = stat[3]!;
+    // "<added>\t<deleted>\t<path>", or an empty path and then both paths of a rename or copy.
+    const tab = token.indexOf(TAB);
+    const tab2 = tab < 0 ? -1 : token.indexOf(TAB, tab + 1);
+    const added = token.subarray(0, Math.max(tab, 0)).toString();
+    const deleted = token.subarray(tab + 1, Math.max(tab2, 0)).toString();
+    if (tab2 < 0 || !/^(\d+|-)$/.test(added) || !/^(\d+|-)$/.test(deleted)) throw new TailsInputError("git log: invalid change statistics");
+    let path = pathText(token.subarray(tab2 + 1));
     let oldPath: string | undefined;
-    if (!path) { oldPath = tokens[i++]!; path = tokens[i++]!; }
+    if (!path) { oldPath = pathText(tokens[i++]!); path = pathText(tokens[i++]!); }
     const change = commit.changes[statIndex++];
     if (!change || change.path !== path || change.oldPath !== oldPath) throw new TailsInputError("git log: change statistics do not match paths");
-    change.binary = stat[1] === "-" || stat[2] === "-";
-    if (!change.binary) { change.added = Number(stat[1]); change.deleted = Number(stat[2]); }
+    change.binary = added === "-" || deleted === "-";
+    if (!change.binary) { change.added = Number(added); change.deleted = Number(deleted); }
   }
   complete();
   return commits;
@@ -124,32 +246,28 @@ export function readHistoryMap(input: string, options: { ref?: string; limit?: n
   const head = resolveCommit(repository, ref);
   const commits = parseLog(git(repository, [
     "log", "--first-parent", "--diff-merges=first-parent", "--root", "--raw", "--numstat", "-z", "--no-abbrev",
-    ...DIFF_OPTIONS, `--max-count=${limit}`, "--format=%x00COMMIT%x00%H%x00%P%x00%an%x00%aI%x00%s%x00", head, "--",
+    ...PINS.log, ...PINS.diff, ...RENAMES, `--max-count=${limit}`, "--format=%x00COMMIT%x00%H%x00%P%x00%an%x00%aI%x00%s%x00", head, "--",
   ]));
 
   // Git treats shallow boundaries as roots, even when the stored commit names parents.
-  const shallowFile = git(repository, ["rev-parse", "--git-path", "shallow"]).trim();
+  const shallowFile = text(repository, ["rev-parse", "--git-path", "shallow"]).trim();
   const shallowPath = resolve(repository, shallowFile);
   const shallow = new Set(existsSync(shallowPath) ? readFileSync(shallowPath, "utf8").trim().split("\n") : []);
   for (const commit of commits) {
     if (!shallow.has(commit.sha)) continue;
-    const headers = git(repository, ["cat-file", "-p", commit.sha]).split("\n\n", 1)[0]!;
-    commit.parents = [...headers.matchAll(/^parent ([0-9a-f]+)$/gm)].map((m) => m[1]!);
+    commit.parents = storedParents(repository, commit.sha);
     if (!commit.parents.length) continue;
-    try {
-      git(repository, ["cat-file", "-e", `${commit.parents[0]}^{commit}`]);
-    } catch {
+    if (!hasCommit(repository, commit.parents[0]!)) {
       commit.firstParentMissing = true;
       commit.changes = [];
       continue;
     }
     // A shallow boundary can still have its parent object locally (e.g. another branch).
-    const diff = git(repository, ["diff-tree", "-r", "--raw", "--numstat", "-z", "--no-abbrev", ...DIFF_OPTIONS, commit.parents[0]!, commit.sha, "--"]);
-    const header = ["", "COMMIT", commit.sha, commit.parents.join(" "), commit.author, commit.authorDate, commit.subject, ""].join("\0");
-    commit.changes = parseLog(header + diff)[0]!.changes;
+    const diff = git(repository, ["diff-tree", "-r", "--raw", "--numstat", "-z", "--no-abbrev", ...PINS.diff, ...RENAMES, commit.parents[0]!, commit.sha, "--"]);
+    commit.changes = parseLog(Buffer.concat([Buffer.from(`\0COMMIT\0${commit.sha}\0\0\0\0\0`), diff]))[0]!.changes;
   }
 
-  const present = new Set(git(repository, ["ls-tree", "-r", "--name-only", "-z", head]).split("\0").filter(Boolean));
+  const present = new Set(fields(git(repository, ["ls-tree", "-r", "--name-only", "-z", head])).filter((f) => f.length).map(pathText));
   const paths = new Set(present);
   for (const commit of commits) for (const change of commit.changes) {
     if (change.status === "deleted") paths.add(change.path);
@@ -176,37 +294,114 @@ export interface FileHunk {
   lines: HunkLine[];
 }
 
-/** Read one changed file on demand. Paths are literal, repository-relative Git paths. */
-export function readFileHunks(input: string, ref: string, path: string): FileHunk[] {
-  const map = readHistoryMap(input, { ref, limit: 1 });
-  const commit = map.commits[0]!;
-  if (commit.firstParentMissing) throw new TailsInputError(`${commit.sha}: first parent ${commit.parents[0]} is missing; hunks are unavailable`);
-  const change = commit.changes.find((c) => c.path === path);
-  if (!change || change.binary) return [];
-  // With both rename paths Git can detect the rename, including its edited lines.
-  const paths = change.oldPath === undefined ? [path] : [change.oldPath, path];
-  const patch = git(map.repository, [
-    "diff-tree", "--root", "--no-commit-id", "-r", "-p", "--unified=3", ...DIFF_OPTIONS,
-    ...(commit.parents.length ? [commit.parents[0]!, commit.sha] : [commit.sha]), "--", ...paths,
-  ]);
-  const hunks: FileHunk[] = [];
+/** One `diff --git` section: the file versions its `index` line names, and its hunks. */
+interface PatchSection {
+  index?: string;
+  hunks: FileHunk[];
+}
+
+function parseSections(patch: string): PatchSection[] {
+  const sections: PatchSection[] = [];
+  let section: PatchSection | undefined;
   let hunk: FileHunk | undefined;
-  let oldLine = 0, newLine = 0;
+  let oldLine = 0, newLine = 0, oldLeft = 0, newLeft = 0;
   for (const line of patch.split("\n")) {
-    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (header) {
-      hunk = { oldStart: Number(header[1]), oldCount: Number(header[2] ?? 1), newStart: Number(header[3]), newCount: Number(header[4] ?? 1), lines: [] };
-      oldLine = hunk.oldStart; newLine = hunk.newStart;
-      hunks.push(hunk);
-    } else if (line.startsWith("diff --git ")) {
-      hunk = undefined;
-    } else if (hunk && line.startsWith("\\ No newline")) {
-      const last = hunk.lines.at(-1);
-      if (last) last.noNewline = true;
-    } else if (hunk && [" ", "+", "-"].includes(line[0]!)) {
-      const kind = line[0] === "+" ? "added" : line[0] === "-" ? "deleted" : "context";
-      hunk.lines.push({ kind, text: line.slice(1), oldLine: kind === "added" ? null : oldLine++, newLine: kind === "deleted" ? null : newLine++ });
+    if (oldLeft > 0 || newLeft > 0) {
+      // A hunk's counts say how many lines it holds. An empty line can only be a blank context line.
+      const kind = line[0] === "+" ? "added" : line[0] === "-" ? "deleted" : line[0] === " " || line === "" ? "context" : undefined;
+      if (kind && hunk) {
+        if (kind !== "added") oldLeft--;
+        if (kind !== "deleted") newLeft--;
+        hunk.lines.push({ kind, text: line.slice(1), oldLine: kind === "added" ? null : oldLine++, newLine: kind === "deleted" ? null : newLine++ });
+        continue;
+      }
     }
+    if (line.startsWith("\\")) {
+      const last = hunk?.lines.at(-1);
+      if (last) last.noNewline = true;
+      continue;
+    }
+    if (oldLeft > 0 || newLeft > 0) throw new TailsInputError("git diff-tree: incomplete hunk");
+    if (line.startsWith("diff --git ")) {
+      section = { hunks: [] };
+      sections.push(section);
+      hunk = undefined;
+      continue;
+    }
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (section && header) {
+      hunk = { oldStart: Number(header[1]), oldCount: Number(header[2] ?? 1), newStart: Number(header[3]), newCount: Number(header[4] ?? 1), lines: [] };
+      oldLine = hunk.oldStart; newLine = hunk.newStart; oldLeft = hunk.oldCount; newLeft = hunk.newCount;
+      section.hunks.push(hunk);
+      continue;
+    }
+    const index = section && !section.hunks.length ? /^index ([0-9a-f]+\.\.[0-9a-f]+)/.exec(line) : null;
+    if (index) section!.index = index[1];
   }
+  return sections;
+}
+
+/**
+ * Raw records come first, then a NUL, then the patch. Each record has one patch section, and a type
+ * change has two (the old file removed, the new one added), in the same order. A section's `index`
+ * line names its file versions, which proves that sections and records line up.
+ */
+function parsePatch(output: Buffer): Map<string, FileHunk[]> {
+  const records: { path: string; typeChange: boolean; oldBlob: string; newBlob: string }[] = [];
+  let pos = 0;
+  const field = (): Buffer => {
+    const end = output.indexOf(NUL, pos);
+    if (end < 0) throw new TailsInputError("git diff-tree: incomplete change record");
+    const value = output.subarray(pos, end);
+    pos = end + 1;
+    return value;
+  };
+  while (output[pos] === COLON) {
+    const [, , oldBlob = "", newBlob = "", code = ""] = field().toString().split(" ");
+    const first = pathText(field());
+    const path = code[0] === "R" || code[0] === "C" ? pathText(field()) : first;
+    records.push({ path, typeChange: code[0] === "T", oldBlob, newBlob });
+  }
+  if (pos < output.length && output[pos++] !== NUL) throw new TailsInputError("git diff-tree: unexpected output after the change records");
+  const sections = parseSections(output.subarray(pos).toString("utf8"));
+  const hunks = new Map<string, FileHunk[]>();
+  let next = 0;
+  for (const record of records) {
+    const none = "0".repeat(record.oldBlob.length);
+    const pairs = record.typeChange ? [[record.oldBlob, none], [none, record.newBlob]] : [[record.oldBlob, record.newBlob]];
+    const list: FileHunk[] = [];
+    for (const [from, to] of pairs) {
+      const section = sections[next++];
+      if (!section || section.index !== (from === to ? undefined : `${from}..${to}`)) throw new TailsInputError("git diff-tree: patch sections do not match the changes");
+      list.push(...section.hunks);
+    }
+    hunks.set(record.path, list);
+  }
+  if (next !== sections.length) throw new TailsInputError("git diff-tree: patch sections do not match the changes");
   return hunks;
+}
+
+/**
+ * F5: the hunks of every change in one commit, against its first parent (or the empty tree for a
+ * root), from one Git process. Keys are change paths as map.json writes them. A binary change, a
+ * mode change and an exact rename or copy have no hunks.
+ */
+export function readCommitHunks(input: string, ref: string): Map<string, FileHunk[]> {
+  const repository = repositoryPath(input);
+  const sha = resolveCommit(repository, ref);
+  const parent = storedParents(repository, sha)[0];
+  try {
+    return parsePatch(git(repository, [
+      "diff-tree", "-r", "--root", "--no-commit-id", "--raw", "-p", "-z", "--full-index", "--unified=3",
+      ...PINS.diff, ...RENAMES, ...(parent ? [parent, sha] : [sha]), "--",
+    ]));
+  } catch (e) {
+    if (parent && !hasCommit(repository, parent)) throw new TailsInputError(`${sha}: first parent ${parent} is missing; hunks are unavailable`);
+    throw e;
+  }
+}
+
+/** Read one changed file on demand. The path is a change path as map.json writes it. */
+export function readFileHunks(input: string, ref: string, path: string): FileHunk[] {
+  return readCommitHunks(input, ref).get(path) ?? [];
 }

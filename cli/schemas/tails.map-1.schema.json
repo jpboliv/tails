@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tails.map/1",
   "title": "tails.map/1",
-  "description": "Local first-parent commit history, newest first. Paths are literal repository-relative Git paths. No working-tree state is included.",
+  "description": "Local first-parent commit history, newest first. Paths are literal repository-relative Git paths. A path that is not valid UTF-8, or that starts with a double quote, is written in Git's C-style quoting (as with core.quotePath=true), surrounding quotes included, so that every path stays distinct and maps back to its bytes. No working-tree state is included.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "repository", "ref", "head", "commits", "files"],

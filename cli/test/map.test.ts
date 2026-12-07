@@ -1,46 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { readFileHunks, readHistoryMap, type HistoryMap } from "../src/history-map.js";
 import { cli, git, read, tmp } from "./helpers.js";
-
-function repository(): string {
-  const repo = tmp("tails-map-");
-  git(repo, "init", "-q", "-b", "main");
-  return repo;
-}
-
-function commit(repo: string, subject: string): string {
-  git(repo, "add", "-A");
-  git(repo, "commit", "-q", "-m", subject);
-  return git(repo, "rev-parse", "HEAD");
-}
-
-function history(): { repo: string; root: string; modified: string; renamed: string; deleted: string; merged: string } {
-  const repo = repository();
-  writeFileSync(join(repo, "code.txt"), "one\ntwo\nthree\nfour\nfive\n");
-  writeFileSync(join(repo, "remove.txt"), "remove me\n");
-  const root = commit(repo, "root");
-  writeFileSync(join(repo, "code.txt"), "one\nTWO\nthree\nfour\nfive\nsix\n");
-  const modified = commit(repo, "modify");
-  git(repo, "mv", "code.txt", "renamed.txt");
-  const renamed = commit(repo, "rename");
-  unlinkSync(join(repo, "remove.txt"));
-  const deleted = commit(repo, "delete");
-  writeFileSync(join(repo, "binary.dat"), Buffer.from([1, 0, 2, 255]));
-  commit(repo, "binary");
-  git(repo, "checkout", "-q", "-b", "side");
-  writeFileSync(join(repo, "side.txt"), "side\n");
-  commit(repo, "side branch");
-  git(repo, "checkout", "-q", "main");
-  writeFileSync(join(repo, "main.txt"), "main\n");
-  commit(repo, "main branch");
-  git(repo, "merge", "-q", "--no-ff", "side", "-m", "merge");
-  return { repo, root, modified, renamed, deleted, merged: git(repo, "rev-parse", "HEAD") };
-}
+import { assertMatchesGit, commit, history, repository } from "./map-helpers.js";
 
 test("map works without specs and matches diff-tree status and numstat for every first-parent commit", () => {
   const { repo, root, merged } = history();
@@ -90,6 +56,7 @@ test("map works without specs and matches diff-tree status and numstat for every
     { path: "main.txt", status: "present" }, { path: "remove.txt", status: "deleted" },
     { path: "renamed.txt", status: "present" }, { path: "side.txt", status: "present" },
   ]);
+  assertMatchesGit(repo, map); // F10
 });
 
 test("limit and ref select a bounded range while the tree includes unchanged files", () => {
@@ -103,7 +70,10 @@ test("limit and ref select a bounded range while the tree includes unchanged fil
   assert.equal(map.commits.length, 1);
   assert.deepEqual(map.commits[0]!.parents, [root]);
   assert.deepEqual(map.files, [{ path: "code.txt", status: "present" }, { path: "remove.txt", status: "present" }]);
-  assert.equal(readHistoryMap(repo, { ref: root }).commits.length, 1);
+  assertMatchesGit(repo, map); // F10
+  const rootMap = readHistoryMap(repo, { ref: root });
+  assert.equal(rootMap.commits.length, 1);
+  assertMatchesGit(repo, rootMap); // F10
 });
 
 test("shallow history retains the true missing parent and never invents root additions", () => {
@@ -118,6 +88,13 @@ test("shallow history retains the true missing parent and never invents root add
   assert.equal(boundary.firstParentMissing, true);
   assert.deepEqual(boundary.changes, []);
   assert.throws(() => readFileHunks(clone, boundary.sha, "main.txt"), /first parent .* is missing/);
+  assertMatchesGit(clone, map); // F10
+  // A boundary whose parent arrived through another branch is diffed against that parent.
+  git(repo, "branch", "other", parent);
+  git(clone, "fetch", "-q", "--depth", "1", "origin", "other");
+  const fetched = readHistoryMap(clone);
+  assert.equal(fetched.commits.find((c) => c.sha === boundary.sha)!.firstParentMissing, false);
+  assertMatchesGit(clone, fetched); // F10
 });
 
 test("unusual filenames survive NUL parsing, rename stats and literal hunk lookup", () => {
@@ -127,16 +104,28 @@ test("unusual filenames survive NUL parsing, rename stats and literal hunk looku
   const literal = ":(glob)*.txt";
   writeFileSync(join(repo, oldPath), "same\n");
   writeFileSync(join(repo, literal), "old\n");
+  // F10: spaces, non-ASCII characters, quotes and backslashes too.
+  mkdirSync(join(repo, "dir with space"));
+  writeFileSync(join(repo, "dir with space", "ñandú é.txt"), "uno\ndos\ntres\n");
+  writeFileSync(join(repo, "with space.txt"), "a b\n");
+  writeFileSync(join(repo, 'quote "q" \\ back.txt'), "q\n");
   commit(repo, "COMMIT");
   git(repo, "mv", oldPath, newPath);
   writeFileSync(join(repo, literal), "new\n");
+  git(repo, "mv", join("dir with space", "ñandú é.txt"), "café ünïcode.txt");
+  writeFileSync(join(repo, "café ünïcode.txt"), "uno\nDOS\ntres\n");
+  writeFileSync(join(repo, "with space.txt"), "a  b\n");
+  writeFileSync(join(repo, 'quote "q" \\ back.txt'), "Q\n");
   const sha = commit(repo, "tabs and newlines");
-  const changes = readHistoryMap(repo).commits[0]!.changes;
+  const map = readHistoryMap(repo);
+  const changes = map.commits[0]!.changes;
   assert.ok(changes.some((c) => c.path === newPath && c.oldPath === oldPath && c.status === "renamed" && c.added === 0));
+  assert.ok(changes.some((c) => c.path === "café ünïcode.txt" && c.oldPath === "dir with space/ñandú é.txt" && c.status === "renamed" && c.added === 1));
   assert.deepEqual(readFileHunks(repo, sha, literal)[0]!.lines, [
     { kind: "deleted", text: "old", oldLine: 1, newLine: null },
     { kind: "added", text: "new", oldLine: null, newLine: 1 },
   ]);
+  assertMatchesGit(repo, map); // F10
 });
 
 test("hunks match git show with old/new line numbers, root and merge diffs", () => {
@@ -170,6 +159,7 @@ test("hunks preserve multiple hunks, deletion line numbers and missing final new
   const removed = readFileHunks(repo, deletion, "file")[0]!;
   assert.equal(removed.newCount, 0);
   assert.ok(removed.lines.every((l, i) => l.oldLine === i + 1 && l.newLine === null));
+  assertMatchesGit(repo, readHistoryMap(repo)); // F10
 });
 
 test("copy and type changes retain their status, paths and counts", () => {
@@ -177,14 +167,23 @@ test("copy and type changes retain their status, paths and counts", () => {
   const original = "one\ntwo\nthree\nfour\nfive\nsix\n";
   writeFileSync(join(repo, "source"), original);
   writeFileSync(join(repo, "type"), "file\n");
-  commit(repo, "root");
+  writeFileSync(join(repo, "mode.sh"), "echo hi\n");
+  const root = commit(repo, "root");
   writeFileSync(join(repo, "copy"), original);
   writeFileSync(join(repo, "source"), original + "seven\n");
   unlinkSync(join(repo, "type")); symlinkSync("source", join(repo, "type"));
-  commit(repo, "copy and type");
-  const changes = readHistoryMap(repo).commits[0]!.changes;
+  chmodSync(join(repo, "mode.sh"), 0o755);
+  git(repo, "add", "-A");
+  git(repo, "update-index", "--add", "--cacheinfo", `160000,${root},sub`);
+  git(repo, "commit", "-q", "-m", "copy, type, mode and gitlink");
+  const map = readHistoryMap(repo);
+  const changes = map.commits[0]!.changes;
   assert.ok(changes.some((c) => c.status === "copied" && c.path === "copy" && c.oldPath === "source" && c.added === 0 && c.deleted === 0));
   assert.ok(changes.some((c) => c.status === "type-changed" && c.path === "type"));
+  // F2: an exact copy of a source edited in the same commit has no hunks of its own.
+  assert.deepEqual(readFileHunks(repo, "HEAD", "copy"), []);
+  assert.equal(readFileHunks(repo, "HEAD", "type").length, 2);
+  assertMatchesGit(repo, map); // F10
 });
 
 test("invalid inputs name the input and exit 2; map rejects other commands' flags", () => {
@@ -193,7 +192,10 @@ test("invalid inputs name the input and exit 2; map rejects other commands' flag
   const invalidRepo = tmp();
   for (const [args, named] of [
     [["--repo", invalidRepo], invalidRepo], [["--repo", repo, "--ref", "no-such-ref"], "no-such-ref"],
-    ...["0", "1001", "1.5", "1e2", "-1", "NaN", ""].map((n) => [["--repo", repo, "--limit", n], `"${n}"`]),
+    // F1: `--limit=<n>` hands every value to Tails, including "-1".
+    ...["0", "1001", "1.5", "1e2", "-1", "NaN", ""].map((n) => [["--repo", repo, `--limit=${n}`], `"${n}"`]),
+    // F1: a separate "-1" never reaches Tails; strict parseArgs rejects it and names --limit.
+    [["--repo", repo, "--limit", "-1"], "--limit"],
     [["--repo", repo, "--strict"], "--strict"], [["--repo", repo, "--no-open"], "--no-open"],
     [["--repo", repo, "--ref", "HEAD", "--ref", "main"], "one --ref"],
   ] as [string[], string][]) {
@@ -202,6 +204,8 @@ test("invalid inputs name the input and exit 2; map rejects other commands' flag
     assert.ok(result.stderr.includes(named), result.stderr);
   }
   assert.match(cli("--help").stdout, /tails map/);
+  // F11: the usage text names the default output folder and where Tails home comes from.
+  assert.match(cli("--help").stdout, /Without --out, map\.json goes to <Tails home>\/maps\/<repo folder>-<hash>\/\. Tails home is --home,\s+then \$TAILS_HOME, then ~\/tails-documentation/);
   assert.equal(cli("index", "--limit", "1").code, 2);
 });
 
@@ -238,6 +242,48 @@ test("home precedence, canonical repo hashing and output safety leave the reposi
   }
 });
 
+test("F3: a dangling symlink or a hard link planted at map.json never leads a write into the repository", () => {
+  const repo = repository();
+  writeFileSync(join(repo, "file"), "ok\n"); commit(repo, "root");
+  const leaf = `${basename(repo)}-${createHash("sha256").update(repo).digest("hex").slice(0, 8)}`;
+  // A dangling symlink, through --out and through the default folder: refused.
+  const dangling = tmp(); symlinkSync(join(repo, "planted.json"), join(dangling, "map.json"));
+  const home = tmp(); mkdirSync(join(home, "maps", leaf), { recursive: true });
+  symlinkSync(join(repo, "planted.json"), join(home, "maps", leaf, "map.json"));
+  for (const args of [["--out", dangling], ["--home", home]]) {
+    const result = cli("map", "--repo", repo, ...args);
+    assert.equal(result.code, 2, result.stdout);
+    assert.match(result.stderr, /map\.json is a symbolic link to a missing path/);
+  }
+  // A hard link to a tracked file: the map replaces the link and leaves the file alone.
+  const linked = tmp(); linkSync(join(repo, "file"), join(linked, "map.json"));
+  const result = cli("map", "--repo", repo, "--out", linked);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal((JSON.parse(read(join(linked, "map.json"))) as HistoryMap).schema, "tails.map/1");
+  assert.deepEqual(readdirSync(linked), ["map.json"]);
+  assert.equal(statSync(join(repo, "file")).nlink, 1);
+  assert.equal(read(join(repo, "file")), "ok\n");
+  assert.ok(!existsSync(join(repo, "planted.json")));
+  assert.equal(git(repo, "status", "--porcelain"), "");
+});
+
+test("F9: a dangling --out symlink, an unusable --out and an empty repository give clear errors", () => {
+  const repo = repository();
+  writeFileSync(join(repo, "file"), "ok\n"); commit(repo, "root");
+  const parent = tmp(); const out = join(parent, "out"); symlinkSync(join(parent, "missing"), out);
+  const dangling = cli("map", "--repo", repo, "--out", out);
+  assert.equal(dangling.code, 2);
+  assert.equal(dangling.stderr, `tails: ${out} is a symbolic link to a missing path, and tails map does not follow it; remove the link or choose another --out`);
+  const file = join(tmp(), "file"); writeFileSync(file, "x");
+  const blocked = cli("map", "--repo", repo, "--out", join(file, "sub"));
+  assert.equal(blocked.code, 2);
+  assert.match(blocked.stderr, /^tails: .*\/file\/sub: cannot write map\.json there \(.*\); choose another --out$/);
+  const empty = repository();
+  const none = cli("map", "--repo", empty, "--out", tmp());
+  assert.equal(none.code, 2);
+  assert.equal(none.stderr, `tails: ${empty}: no commits yet on branch "main"; there is no history to map`);
+});
+
 test("defaults cap at 30 commits and restored paths are present at head", () => {
   const repo = repository();
   writeFileSync(join(repo, "file"), "first\n"); commit(repo, "root");
@@ -248,13 +294,34 @@ test("defaults cap at 30 commits and restored paths are present at head", () => 
   const map = readHistoryMap(repo, { limit: 1000 });
   assert.equal(map.commits.length, 32);
   assert.deepEqual(map.files, [{ path: "file", status: "present" }]);
+  assertMatchesGit(repo, map); // F10
   mkdirSync(join(repo, "nested"));
   assert.equal(readHistoryMap(join(repo, "nested"), { limit: 1 }).repository, repo);
 });
 
 // Test-only validator for every keyword used by this schema. No runtime dependency.
 type Schema = { type?: string; const?: unknown; enum?: unknown[]; required?: string[]; properties?: Record<string, Schema>; additionalProperties?: boolean; items?: Schema; minItems?: number; maxItems?: number; minimum?: number; pattern?: string; format?: string; allOf?: Schema[]; anyOf?: Schema[]; not?: Schema; if?: Schema; then?: Schema; else?: Schema };
+
+// F8: the validator fails on any keyword, type or format it does not implement, anywhere in the schema.
+const KEYWORDS = new Set(["$schema", "$id", "title", "description", "type", "const", "enum", "required", "properties", "additionalProperties", "items", "minItems", "maxItems", "minimum", "pattern", "format", "allOf", "anyOf", "not", "if", "then", "else"]);
+function assertImplemented(schema: Schema, at = "#"): void {
+  for (const [key, value] of Object.entries(schema)) {
+    assert.ok(KEYWORDS.has(key), `${at}: the test validator does not implement "${key}"`);
+    if (key === "type") assert.ok(["array", "boolean", "integer", "number", "object", "string"].includes(value as string), `${at}: the test validator does not implement type "${value}"`);
+    if (key === "format") assert.equal(value, "date-time", `${at}: the test validator does not implement format "${value}"`);
+    if (key === "additionalProperties" || key === "items") assert.equal(typeof value, key === "items" ? "object" : "boolean", `${at}: the test validator does not implement this form of "${key}"`);
+  }
+  for (const [name, sub] of Object.entries(schema.properties ?? {})) assertImplemented(sub, `${at}/properties/${name}`);
+  for (const key of ["items", "not", "if", "then", "else"] as const) if (schema[key]) assertImplemented(schema[key], `${at}/${key}`);
+  for (const key of ["allOf", "anyOf"] as const) (schema[key] ?? []).forEach((sub, i) => assertImplemented(sub, `${at}/${key}/${i}`));
+}
+
 function validate(value: unknown, schema: Schema): void {
+  assertImplemented(schema);
+  check(value, schema);
+}
+
+function check(value: unknown, schema: Schema): void {
   if (schema.type) assert.ok(schema.type === "array" ? Array.isArray(value) : schema.type === "integer" ? Number.isInteger(value) : schema.type === "object" ? value !== null && typeof value === "object" && !Array.isArray(value) : typeof value === schema.type);
   if ("const" in schema) assert.deepEqual(value, schema.const);
   if (schema.enum) assert.ok(schema.enum.includes(value));
@@ -264,20 +331,20 @@ function validate(value: unknown, schema: Schema): void {
   if (Array.isArray(value)) {
     if (schema.minItems !== undefined) assert.ok(value.length >= schema.minItems);
     if (schema.maxItems !== undefined) assert.ok(value.length <= schema.maxItems);
-    if (schema.items) for (const item of value) validate(item, schema.items);
+    if (schema.items) for (const item of value) check(item, schema.items);
   } else if (typeof value === "object" && value !== null) {
     const object = value as Record<string, unknown>;
     for (const key of schema.required ?? []) assert.ok(key in object, `missing ${key}`);
     for (const [key, item] of Object.entries(object)) {
       if (schema.additionalProperties === false) assert.ok(schema.properties && key in schema.properties, `undocumented ${key}`);
-      if (schema.properties?.[key]) validate(item, schema.properties[key]);
+      if (schema.properties?.[key]) check(item, schema.properties[key]);
     }
   }
-  const matches = (s: Schema) => { try { validate(value, s); return true; } catch { return false; } };
-  for (const s of schema.allOf ?? []) validate(value, s);
+  const matches = (s: Schema) => { try { check(value, s); return true; } catch { return false; } };
+  for (const s of schema.allOf ?? []) check(value, s);
   if (schema.anyOf) assert.ok(schema.anyOf.some(matches));
   if (schema.not) assert.ok(!matches(schema.not));
-  if (schema.if) { const branch = matches(schema.if) ? schema.then : schema.else; if (branch) validate(value, branch); }
+  if (schema.if) { const branch = matches(schema.if) ? schema.then : schema.else; if (branch) check(value, branch); }
 }
 
 test("map.json documents every key and satisfies its schema, including binary and shallow records", () => {
@@ -299,4 +366,20 @@ test("map.json documents every key and satisfies its schema, including binary an
   const missing = structuredClone(map);
   delete (missing.commits[0] as Partial<HistoryMap["commits"][number]>).parents;
   assert.throws(() => validate(missing, schema), /missing parents/);
+});
+
+test("F8: the test validator fails on a schema keyword, type or format that it does not implement", () => {
+  const { repo } = history();
+  const map = readHistoryMap(repo);
+  const schema = JSON.parse(read(new URL("../../schemas/tails.map-1.schema.json", import.meta.url).pathname)) as Schema;
+  validate(map, schema);
+  const unique = structuredClone(schema) as Schema & { properties: { files: Schema & { uniqueItems?: boolean } } };
+  unique.properties.files.uniqueItems = true;
+  assert.throws(() => validate(map, unique), /#\/properties\/files: the test validator does not implement "uniqueItems"/);
+  const deep = structuredClone(schema);
+  Object.assign(deep.properties!.commits!.items!.properties!.changes!.items!.allOf![0]!.then!, { minProperties: 1 });
+  assert.throws(() => validate(map, deep), /does not implement "minProperties"/);
+  const format = structuredClone(schema);
+  format.properties!.head!.format = "uri";
+  assert.throws(() => validate(map, format), /does not implement format "uri"/);
 });

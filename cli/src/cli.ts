@@ -28,6 +28,8 @@ const USAGE = `tails: requirement tracking, spec reports and project skills
   tails site   --repo <path> [--ref <ref>]... [--out site/]
   tails review --repo <path> --base <ref> --head <ref> [--with <ref>]... [--out review.md]
   tails map    [--repo <path>] [--ref <ref>] [--limit 30] [--out <dir>] [--home <dir>]   write map.json
+    Without --out, map.json goes to <Tails home>/maps/<repo folder>-<hash>/. Tails home is --home,
+    then $TAILS_HOME, then ~/tails-documentation.
   tails serve  [<dir>] [--port 4173]                          preview a site at http://127.0.0.1:<port>/
   tails skills list|show|init|prepare [<role>] --repo <path>   select and customize agent skills
     prepare needs --task <request> [--out <new directory>]; roles: spec-review, pr-review, conformance
