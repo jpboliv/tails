@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { DEFAULT_CONFIG } from "./config.js";
 import type { SourceDoc } from "./indexer.js";
 import { TailsInputError, type DocKind, type DocPath, type RefSource } from "./model.js";
+import { encodePath } from "./util.js";
 import { parseYaml, YamlError } from "./yaml-lite.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -158,8 +159,8 @@ export const REPORTS = "reports";
 
 /** A feature name is one filename, never a path or a command. */
 export function checkSlug(slug: string): void {
-  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(slug) || ["new", "list"].includes(slug.toLowerCase())) {
-    throw new TailsInputError(`invalid feature name "${slug}"; use letters, numbers, hyphens or underscores, starting with a letter or number (not new or list)`);
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(slug) || ["new", "list", "prepare", "import"].includes(slug.toLowerCase())) {
+    throw new TailsInputError(`invalid feature name "${slug}"; use letters, numbers, hyphens or underscores, starting with a letter or number (not new, list, prepare or import)`);
   }
 }
 
@@ -211,7 +212,7 @@ export interface PullRequest {
 export interface GitHub {
   pull(pr: PrRef): PullRequest;
   /** Files the pull request changes, with their status (added, modified, removed, renamed). */
-  pullFiles(pr: PrRef): readonly { readonly path: string; readonly status: string }[];
+  pullFiles(pr: PrRef): readonly { readonly path: string; readonly status: string; readonly previousPath?: string }[];
   /** A file's text at a ref, or null when it does not exist there. */
   file(owner: string, repo: string, ref: string, path: string): string | null;
   /** The commit a ref points at. */
@@ -230,7 +231,6 @@ function gh(args: readonly string[]): string {
 
 class GhError extends TailsInputError {}
 
-const enc = (path: string) => path.split("/").map(encodeURIComponent).join("/");
 
 export const githubCli: GitHub = {
   pull({ owner, repo, number }) {
@@ -255,18 +255,18 @@ export const githubCli: GitHub = {
     };
   },
   pullFiles({ owner, repo, number }) {
-    const out = gh(["api", "--paginate", `repos/${owner}/${repo}/pulls/${number}/files?per_page=100`, "--jq", ".[] | [.filename, .status] | @tsv"]);
+    const out = gh(["api", "--paginate", `repos/${owner}/${repo}/pulls/${number}/files?per_page=100`, "--jq", ".[] | [.filename, .status, .previous_filename // \"\"] | @tsv"]);
     return out
       .split("\n")
       .filter(Boolean)
       .map((l) => {
-        const [path = "", status = ""] = l.split("\t");
-        return { path, status };
+        const [path = "", status = "", previousPath] = l.split("\t");
+        return { path, status, ...(previousPath ? { previousPath } : {}) };
       });
   },
   file(owner, repo, ref, path) {
     try {
-      return gh(["api", "-H", "Accept: application/vnd.github.raw+json", `repos/${owner}/${repo}/contents/${enc(path)}?ref=${encodeURIComponent(ref)}`]);
+      return gh(["api", "-H", "Accept: application/vnd.github.raw+json", `repos/${owner}/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`]);
     } catch (e) {
       if (e instanceof GhError && /\(HTTP 404\)/.test(e.message)) return null;
       throw e;
@@ -293,6 +293,13 @@ export interface FeatureSource {
   /** Where the text was read: the head of an open pull request, or the branch a merged one went into. */
   readonly readFrom: RefSource;
   readonly docs: readonly DocPath[];
+  /** Renamed documents' base paths by current location, when Tails listed the PR's files (no `file:`). */
+  readonly renamedFrom?: Readonly<Record<string, string>>;
+}
+
+/** Each renamed document among `paths`, keyed by its owner/repo/path location, mapped to its old repository path. */
+export function renamesIn(files: ReturnType<GitHub["pullFiles"]>, owner: string, repo: string, paths: readonly string[]): Record<string, string> {
+  return Object.fromEntries(files.filter((f) => f.status === "renamed" && f.previousPath && paths.includes(f.path)).map((f) => [`${owner}/${repo}/${f.path}`, f.previousPath!]));
 }
 
 export interface Feature {
@@ -327,13 +334,19 @@ export function buildFeature(spec: FeatureSpec, slug: string, github: GitHub): F
   for (const role of DOC_ROLES) {
     for (const l of spec.docs[role]) {
       const pr = parsePr(l.link);
+      let renamedFrom: Record<string, string> | undefined;
       let owner: string, repo: string, ref: string, paths: string[], pull: PullRequest | null = null;
       if (pr) {
         pull = github.pull(pr);
         ({ owner, repo } = pr);
         // A merged document lives on the branch it went into, where later pull requests may have changed it.
         ref = pull.state === "merged" ? pull.baseRef : pull.headSha;
-        paths = l.file ? [l.file] : pickDocs(role, github.pullFiles(pr), l.link);
+        if (l.file) paths = [l.file];
+        else {
+          const files = github.pullFiles(pr);
+          paths = pickDocs(role, files, l.link);
+          renamedFrom = renamesIn(files, owner, repo, paths);
+        }
         if (pull.state === "closed") notes.push(`${ROLE_LABEL[role]}: ${pull.repo}#${pull.number} was closed without merging. Tails read it at its last commit.`);
       } else {
         const blob = parseBlob(l.link)!;
@@ -365,7 +378,7 @@ export function buildFeature(spec: FeatureSpec, slug: string, github: GitHub): F
         docs.set(path, { path, kind: ROLE_KIND[role], text, source: readFrom });
         mine.push(path);
       }
-      sources.push({ role, link: l.link, pull, readFrom, docs: mine });
+      sources.push({ role, link: l.link, pull, readFrom, docs: mine, ...(renamedFrom ? { renamedFrom } : {}) });
     }
   }
 

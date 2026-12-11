@@ -1,5 +1,18 @@
 import { createHash } from "node:crypto";
-import type { Definition, TextHash } from "./model.js";
+import { lstatSync } from "node:fs";
+import { TailsInputError, type Definition, type TextHash } from "./model.js";
+
+/** A repository path for a URL: each segment percent-encoded, slashes kept. */
+export const encodePath = (path: string): string => path.split("/").map(encodeURIComponent).join("/");
+
+/** Tails-owned folders and files must not redirect writes or reads elsewhere. A missing path is fine. */
+export function refuseSymlinks(paths: readonly string[], what: string): void {
+  for (const path of paths) {
+    try {
+      if (lstatSync(path).isSymbolicLink()) throw new TailsInputError(`${path}: ${what} must not be symbolic links`);
+    } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  }
+}
 
 export function normalizeText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
