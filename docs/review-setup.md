@@ -1,6 +1,6 @@
 # Spec: Markdown review setup for Tails — V1
 
-Status: accepted scope for [PR #5](https://github.com/jpboliv/tails/pull/5). The examples below describe the intended setup; some require changes to the PR.
+Status: accepted direction, delivered in follow-up pull requests after [PR #5](https://github.com/jpboliv/tails/pull/5), which shipped the structured conformance assessments and the three regression fixes below. The rest of this setup is tracked in [#9](https://github.com/jpboliv/tails/issues/9) and [#11](https://github.com/jpboliv/tails/issues/11); product questions are still open, so details may change.
 
 ## What a team should be able to do
 
