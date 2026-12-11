@@ -1,6 +1,7 @@
 // Assessment boundary: schema validation followed by cross-reference and verdict consistency checks.
-import { Ajv, type ValidateFunction } from "ajv";
+import type { Ajv as AjvClass, ValidateFunction } from "ajv";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { TailsInputError } from "./model.js";
 
 export interface SpecEvidence { readonly source: string; readonly line: number | null; readonly quote: string }
@@ -67,13 +68,19 @@ export interface Assessment {
 
 let validate: ValidateFunction<Assessment> | undefined;
 
+/** Loaded on first use, so only commands that parse assessments pay for the validator. */
+function compileValidator(): ValidateFunction<Assessment> {
+  const { Ajv } = createRequire(import.meta.url)("ajv") as { Ajv: typeof AjvClass };
+  return new Ajv({ allErrors: true, strict: true }).compile<Assessment>(
+    JSON.parse(readFileSync(new URL("../../schemas/tails.verdict-2.schema.json", import.meta.url), "utf8")),
+  );
+}
+
 export function parseAssessment(text: string, file: string): Assessment {
   const fail = (message: string): never => { throw new TailsInputError(`${file}: ${message}`); };
   let raw: unknown;
   try { raw = JSON.parse(text); } catch { return fail("not valid JSON"); }
-  validate ??= new Ajv({ allErrors: true, strict: true }).compile<Assessment>(
-    JSON.parse(readFileSync(new URL("../../schemas/tails.verdict-2.schema.json", import.meta.url), "utf8")),
-  );
+  validate ??= compileValidator();
   if (!validate(raw)) return fail(validate.errors!.slice(0, 5).map((e) => `${e.instancePath || "/"} ${e.message}`).join("; "));
   const a = raw;
   const unique = <T>(items: readonly T[], key: (x: T) => string, kind: string): Map<string, T> => {
@@ -136,7 +143,8 @@ export function parseAssessment(text: string, file: string): Assessment {
   return a;
 }
 
-export const prKey = (pr: Assessment["pr"]): string => `${pr.repo}#${pr.number}`;
+/** A pull request's identity across assessments, feature links and reports: owner/repo#number. */
+export const prKey = (pr: { readonly repo: string; readonly number: number }): string => `${pr.repo}#${pr.number}`;
 export const OUTCOME_LABEL: Readonly<Record<Outcome, string>> = {
   met: "Met", missing: "Missing", deviates: "Deviates", not_checkable: "Not checkable from the diff",
   blocked: "Blocked", moved: "Moved to another ticket", unresolved: "Unresolved spec defect",

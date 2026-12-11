@@ -1,23 +1,27 @@
 // Evidence-first implementation report. A conformance verdict is separate from verification status.
 import { OUTCOME_LABEL, prKey, type Assessment, type SpecEvidence } from "./assessment.js";
-import { assessedRequirements, type AssessmentRun, type UnreadableAssessment } from "./feature-assessments.js";
-import { chip, esc, page, type Tone } from "./html.js";
+import { assessedRequirements, countsAsCurrent, type AssessedRequirement, type AssessmentRun, type UnreadableAssessment } from "./feature-assessments.js";
+import { chip, esc, OUT, page, type Tone } from "./html.js";
 import type { SpecIndex } from "./model.js";
-import { plural, shortHash } from "./util.js";
+import { encodePath, plural, shortHash } from "./util.js";
 
 const anchor = (key: string) => `r-${shortHash([key])}`;
 const tone = (outcome: string): Tone => outcome === "met" ? "ok" : ["missing", "deviates", "mixed"].includes(outcome) ? "warn" : "neutral";
 const label = (outcome: string) => OUTCOME_LABEL[outcome as keyof typeof OUTCOME_LABEL] ?? (outcome === "mixed" ? "Mixed PR outcomes" : "No verified-current evidence");
 const list = (items: readonly string[]) => items.length ? `<ul>${items.map((s) => `<li>${s}</li>`).join("")}</ul>` : "<p>None.</p>";
-const outbound = (url: string, text: string) => `<a href="${esc(url)}" rel="noopener noreferrer nofollow">${esc(text)}</a>`;
-const encodedPath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
+const outbound = (url: string, text: string) => `<a href="${esc(url)}"${OUT}>${esc(text)}</a>`;
+/** A reviewed outcome, coloured only when its review counts as current. */
+const outcomeChip = (run: AssessmentRun, verdict: string, suffix = "") => chip(countsAsCurrent(run) ? tone(verdict) : "neutral", label(verdict) + suffix);
+const runState = (run: AssessmentRun) => run.superseded ? "superseded" : run.freshness === "unverified" ? "unverified inputs" : run.freshness;
+const evidenceLink = ({ run, result }: AssessedRequirement["evidence"][number]) =>
+  `<p><a href="#${run.id}-${anchor(result.key)}">${esc(prKey(run.assessment.pr))}</a> ${outcomeChip(run, result.verdict, ` · ${runState(run)}`)}</p>`;
 
 function specEvidence(a: Assessment, e: SpecEvidence): string {
   const s = a.sources.find((s) => s.key === e.source)!;
   const location = `${s.location}${e.line ? `:${e.line}` : ""} @ ${s.revision}`;
   const url = /^https?:\/\//.test(s.location) ? s.location
     : /^[\w.-]+\/[\w.-]+\/.+/.test(s.location) && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(s.revision)
-      ? `https://github.com/${s.location.split("/").slice(0, 2).join("/")}/blob/${s.revision}/${encodedPath(s.location.split("/").slice(2).join("/"))}${e.line ? `#L${e.line}` : ""}` : null;
+      ? `https://github.com/${s.location.split("/").slice(0, 2).join("/")}/blob/${s.revision}/${encodePath(s.location.split("/").slice(2).join("/"))}${e.line ? `#L${e.line}` : ""}` : null;
   return `<p>${url ? outbound(url, location) : esc(location)}</p><blockquote>${esc(e.quote)}</blockquote>`;
 }
 
@@ -28,10 +32,10 @@ export function assessmentSummary(runs: readonly AssessmentRun[]): string {
 
 export function conformancePage(index: SpecIndex, runs: readonly AssessmentRun[], name: string, linkedPrs: readonly string[], unreadable: readonly UnreadableAssessment[] = []): string {
   const rows = assessedRequirements(index, runs);
-  const summaries = rows.map((row) => `<tr><td>${esc(row.id)}</td><td class="req">${esc(row.text)}<br><small>${esc(row.source)}</small></td><td>${chip(tone(row.outcome), label(row.outcome))}</td><td>${row.evidence.map((e) => `<p><a href="#${e.run}-${anchor(e.result.key)}">${esc(e.pr)}</a> ${chip(e.freshness === "current" && !e.superseded ? tone(e.result.verdict) : "neutral", `${label(e.result.verdict)} · ${e.superseded ? "superseded" : e.freshness === "unverified" ? "unverified inputs" : e.freshness}`)}</p>`).join("") || "—"}</td></tr>`).join("");
+  const summaries = rows.map((row) => `<tr><td>${esc(row.id)}</td><td class="req">${esc(row.text)}<br><small>${esc(row.source)}</small></td><td>${chip(tone(row.outcome), label(row.outcome))}</td><td>${row.evidence.map(evidenceLink).join("") || "—"}</td></tr>`).join("");
   const attention = linkedPrs.flatMap((pr) => {
     const latest = runs.filter((r) => !r.superseded && prKey(r.assessment.pr) === pr);
-    if (latest.some((r) => r.freshness === "current" && r.assessment.overall !== "cannot_check")) return [];
+    if (latest.some((r) => countsAsCurrent(r) && r.assessment.overall !== "cannot_check")) return [];
     const message = !latest.length ? "No readable assessment imported."
       : latest.some((r) => r.freshness === "unverified") ? "Assessment retained; inputs need verification. See the source details below."
         : latest.some((r) => r.freshness === "outdated") ? "Inputs changed; prepare an updated assessment."
@@ -41,9 +45,9 @@ export function conformancePage(index: SpecIndex, runs: readonly AssessmentRun[]
   const runHtml = runs.map((run) => {
     const a = run.assessment;
     const verdict = { conforms: "Conforms — no decisions needed", does_not_conform: `Does not conform — ${plural(a.decisions.length, "decision")} needed`, cannot_check: "Cannot check" }[a.overall];
-    const resultRows = a.results.map((r) => `<details id="${run.id}-${anchor(r.key)}"><summary>${esc(r.id)} · ${esc(r.requirement)} · ${chip(run.freshness === "current" && !run.superseded ? tone(r.verdict) : "neutral", label(r.verdict))}</summary>
+    const resultRows = a.results.map((r) => `<details id="${run.id}-${anchor(r.key)}"><summary>${esc(r.id)} · ${esc(r.requirement)} · ${outcomeChip(run, r.verdict)}</summary>
       ${specEvidence(a, r.spec)}
-      ${list(r.code.map((c) => `${outbound(`https://github.com/${a.pr.repo}/blob/${a.pr.head_sha}/${encodedPath(c.path)}#L${c.line}`, `${c.path}:${c.line}`)}<pre>${esc(c.quote)}</pre>`))}
+      ${list(r.code.map((c) => `${outbound(`https://github.com/${a.pr.repo}/blob/${a.pr.head_sha}/${encodePath(c.path)}#L${c.line}`, `${c.path}:${c.line}`)}<pre>${esc(c.quote)}</pre>`))}
       <p>${esc(r.note)}${r.moved_to ? ` Moved to ${esc(r.moved_to)}.` : ""}</p>
       ${list([...r.decision_ids.map((id) => `<a href="#${run.id}-${anchor(id)}">Decision ${esc(id)}</a>`), ...r.defect_ids.map((id) => `<a href="#${run.id}-${anchor(id)}">Spec defect ${esc(id)}</a>`)])}</details>`).join("");
     const decisions = a.decisions.map((d) => `<article class="finding warn" id="${run.id}-${anchor(d.id)}"><h4>${esc(d.id)} · ${esc(d.kind)} · ${d.declared ? "Declared" : "Not declared"}</h4>

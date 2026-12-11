@@ -89,6 +89,20 @@ test("renumbering a record and its verification marker still blocks a spec revie
   assert.notEqual(read(source).entries[0]?.text_hash, read(source.replace("EX-API-10", "EX-API-11")).entries[0]?.text_hash);
 });
 
+test("renumbering a short record in an aligned table blocks, and realigned neighbours are unchanged", () => {
+  const read = (text: string) => index(doc("tdd", text));
+  const base = read("# Design\n\n| ID    | Rule        |\n| ----- | ----------- |\n| WL-9  | Return 201. |\n| WL-11 | Other.      |\n\n_Verify (WL-9):_ Assert the status.\n");
+  // A formatter keeps the column width: WL-10 fills the padding WL-9 had.
+  const renumbered = read("# Design\n\n| ID    | Rule        |\n| ----- | ----------- |\n| WL-10 | Return 201. |\n| WL-11 | Other.      |\n\n_Verify (WL-10):_ Assert the status.\n");
+  assert.deepEqual(review(base, renumbered, [], []).blockers.map((b) => b.kind), ["renumbered"]);
+  // A wider ID column realigns every row; the other records' contracts did not change.
+  const narrow = read("# Design\n\n| ID   | Rule        |\n| ---- | ----------- |\n| WL-1 | Return 201. |\n| WL-2 | Other.      |\n");
+  const wide = read("# Design\n\n| ID    | Rule        |\n| ----- | ----------- |\n| WL-1  | Return 201. |\n| WL-2  | Other.      |\n| WL-10 | New.        |\n");
+  const result = review(narrow, wide, [], []);
+  assert.deepEqual(result.changed.map((e) => e.id), []);
+  assert.deepEqual(result.blockers, []);
+});
+
 test("short IDs are scoped to their document and unrelated tickets do not become dangling records", () => {
   const result = index(
     doc("tdd", "# A\n\nRecord IDs: `WL-<n>`.\n\n- **WL-01** A.\n\nSee WL-02 and APP-42.\n", "tdd/a.md"),

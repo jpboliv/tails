@@ -2,7 +2,7 @@
 // document text, output is a SpecIndex. Reading files or git lives in repo.ts.
 import { posix } from "node:path";
 import type { Config } from "./config.js";
-import { checkDefinition, citationTokens, familySpec, isShortRecord, prdColumn } from "./families.js";
+import { checkDefinition, citationTokens, familySpec, isShortRecord, prdColumn, shortRecordPrefix } from "./families.js";
 import { completeContracts } from "./contracts.js";
 import { blockLines, readDocument, type Heading, type PlacedBlock } from "./markdown.js";
 import {
@@ -103,7 +103,7 @@ function parseDoc(src: SourceDoc, config: Config): ParsedDoc {
   // Explicit ID forms, verification notes and ID columns establish short-record namespaces.
   const recordPrefixes = new Set<string>();
   const declare = (id: string) => {
-    const prefix = /^([A-Z][A-Z0-9]*)-\d+$/.exec(id)?.[1];
+    const prefix = shortRecordPrefix(id);
     if (prefix) recordPrefixes.add(prefix);
   };
   for (const { block } of blocks) {
@@ -282,11 +282,16 @@ function parseDoc(src: SourceDoc, config: Config): ParsedDoc {
   const epic = config.epics[doc] ?? findEpic(src.text, blocks);
   const complete = completeContracts(lines, blocks, entries);
   // Continuations of a bullet record own their prose/table citations as well as the opening line.
+  // The first record (in definition order) whose span holds a line owns it.
+  const recordAt = new Map<number, IdKey>();
+  for (const e of complete) {
+    if (e.family !== "REC") continue;
+    for (let line = e.line + 1; line <= (e.end_line ?? e.line); line++) if (!recordAt.has(line)) recordAt.set(line, e.key);
+  }
   for (let i = 0; i < citations.length; i++) {
     const c = citations[i]!;
-    if (c.from) continue;
-    const record = complete.find((e) => e.family === "REC" && e.line < c.line && (e.end_line ?? e.line) >= c.line);
-    if (record) citations[i] = { ...c, from: record.key };
+    const record = c.from ? undefined : recordAt.get(c.line);
+    if (record) citations[i] = { ...c, from: record };
   }
   return { info: { path: doc, kind: src.kind, title, epic, ...(src.source ? { source: src.source } : {}) }, links, entries: complete, citations, scopeRows, matrixTables };
 }
@@ -354,12 +359,12 @@ export function buildIndex(sources: readonly SourceDoc[], config: Config, option
     return isShortRecord(c.family, c.id) && matches.length !== 1 ? null : matches[0] ?? null;
   };
 
+  // A short reference is a record citation only where its group defines that namespace.
+  const namespace = (doc: DocPath, id: string) => `${groups.get(doc)}|${shortRecordPrefix(id)}`;
+  const namespaces = new Set(entries.filter((e) => isShortRecord(e.family, e.id)).map((e) => namespace(e.doc, e.id)));
   const citations: Citation[] = [];
   for (const c of parsed.flatMap((p) => p.citations)) {
-    if (isShortRecord(c.family, c.id)) {
-      const prefix = c.id.replace(/\d+$/, "");
-      if (!entries.some((e) => isShortRecord(e.family, e.id) && e.id.startsWith(prefix) && groups.get(e.doc) === groups.get(c.doc))) continue;
-    }
+    if (isShortRecord(c.family, c.id) && !namespaces.has(namespace(c.doc, c.id))) continue;
     const to = resolve(c);
     if (to === null && familySpec(c.family).ambiguous && !familiesInGroup.get(groups.get(c.doc)!)?.has(c.family)) continue;
     citations.push({ ...c, to });

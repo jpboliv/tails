@@ -3,7 +3,7 @@
 import { adviceFor, citeLabel, QUOTES, ROLE_NAME, type Cite, type Finding } from "./drift.js";
 import { canCheckCitation, DOC_KINDS, DOC_LABEL, hasKind } from "./availability.js";
 import { familySpec } from "./families.js";
-import { chip, esc, inlineMd, page, rel, type Crumb, type Tone } from "./html.js";
+import { chip, esc, inlineMd, OUT, page, rel, type Crumb, type Tone } from "./html.js";
 import type { SourceDoc } from "./indexer.js";
 import { epics, TRACE_LABEL, type Epic, type Requirement, type Trace } from "./ledger.js";
 import type { Citation, Definition, DocInfo, SpecIndex } from "./model.js";
@@ -13,6 +13,7 @@ import { DOC_ROLES, ROLE_KIND, type Feature, type PullRequest } from "./feature.
 import { browseControls, browseEmpty, icon } from "./workspace.js";
 import { posix } from "node:path";
 import { compareBy, gist, oneLine, plural } from "./util.js";
+import { prKey } from "./assessment.js";
 import { assessmentSummary, conformancePage } from "./assessment-site.js";
 import type { AssessmentRun, UnreadableAssessment } from "./feature-assessments.js";
 
@@ -211,7 +212,6 @@ ${fails.length ? `${sectionHead("contradictions", "Contradictions", "Read the ev
   return page({ path, title: f?.feature.spec.name ?? "Overview", section: "overview", body, source: ctx.source, workspace: true });
 }
 
-const OUT = ' rel="noopener noreferrer nofollow"';
 const STATE_TONE: Record<PullRequest["state"], Tone> = { open: "info", draft: "neutral", merged: "ok", closed: "warn" };
 const prState = (p: PullRequest) => chip(STATE_TONE[p.state], p.state[0]!.toUpperCase() + p.state.slice(1));
 
@@ -554,7 +554,7 @@ export function renderSite(index: SpecIndex, sources: readonly SourceDoc[], find
   files.set("index.html", overview(ctx));
   files.set("drift.html", findingsHtml(ctx));
   files.set("docs.html", docsHtml(ctx));
-  if (feature) files.set("conformance.html", conformancePage(feature.assessmentIndex ?? index, feature.assessments ?? [], feature.feature.spec.name, feature.feature.implementation.map((p) => `${p.repo}#${p.number}`), feature.unreadableAssessments));
+  if (feature) files.set("conformance.html", conformancePage(feature.assessmentIndex ?? index, feature.assessments ?? [], feature.feature.spec.name, feature.feature.implementation.map(prKey), feature.unreadableAssessments));
   for (const e of ctx.epics) files.set(epicPage(e.group), epicHtml(ctx, e));
   for (const e of index.entries) files.set(idPage(e), idHtml(ctx, e, reqOf.get(e.key)));
   for (const src of sources) {

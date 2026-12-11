@@ -1,6 +1,6 @@
 // `tails feature`: list features, create one from links, or read one and open its report.
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { DEFAULT_CONFIG } from "./config.js";
@@ -30,8 +30,8 @@ import { buildIndex, type SourceDoc } from "./indexer.js";
 import { TailsInputError, type DocPath, type SpecIndex } from "./model.js";
 import { serve } from "./serve.js";
 import { renderSite } from "./site.js";
-import { plural, toJson } from "./util.js";
-import { assessFreshness, featureSnapshots, readAssessments } from "./feature-assessments.js";
+import { plural, refuseSymlinks, toJson } from "./util.js";
+import { assessFreshness, featureSnapshots, readAssessments, type SpecSnapshot } from "./feature-assessments.js";
 
 export interface FeatureOptions {
   readonly home: string;
@@ -53,33 +53,38 @@ export function renderFeature(home: string, slug: string, github: GitHub, readAt
   const spec = readFeature(home, slug);
   const feature = buildFeature(spec, slug, github);
   const { assessments: stored, unreadable } = readAssessments(home, slug);
-  const snapshots = featureSnapshots(feature, github);
-  const assessments = assessFreshness(stored, feature, snapshots);
   if (feature.docs.length === 0) throw new TailsInputError(`${slug}: no documents found in the linked pull requests`);
   const notes = [...feature.notes];
   if (unreadable.length) notes.push(`${plural(unreadable.length, "stored assessment")} could not be read. Files were retained; see Implementation assessments for diagnostics.`);
-  const indexSources = (sources: readonly SourceDoc[]): SpecIndex => {
+  // The conformance baseline supplements the feature report; it must never stop the report itself.
+  let snapshots: SpecSnapshot[] | null = null;
+  try { snapshots = featureSnapshots(feature, github); }
+  catch (e) {
+    if (!(e instanceof TailsInputError)) throw e;
+    notes.push(`Conformance baseline unavailable: ${e.message}. Imported assessments cannot be checked against current spec revisions.`);
+  }
+  const assessments = assessFreshness(stored, feature, snapshots);
+  /** Without `explain`, an indexing error stops the report; with it, the report continues and says why. */
+  const indexSources = (sources: readonly SourceDoc[], explain?: (error: string) => string): SpecIndex => {
     const options = { refs: feature.sources.map((s) => s.readFrom), group: feature.linear?.key ?? slug };
     try { return buildIndex(sources, DEFAULT_CONFIG, options); }
     catch (e) {
-      if ((!stored.length && !unreadable.length) || !(e instanceof TailsInputError)) throw e;
-      notes.push(`Spec indexing unavailable: ${e.message}. Read the source and imported spec defects; document coverage was not assessed.`);
+      if (!explain || !(e instanceof TailsInputError)) throw e;
+      notes.push(explain(e.message));
       return { ...buildIndex([], DEFAULT_CONFIG, options), docs: sources.map((s) => ({ path: s.path, kind: s.kind, title: s.path, epic: null, group: options.group, ...(s.source ? { source: s.source } : {}) })) };
     }
   };
-  const index = indexSources(feature.docs);
-  const baseline = snapshots.filter((s) => s.purpose === "baseline").map((s): SourceDoc => ({ path: s.location as DocPath, kind: s.kind, text: s.text, source: { ref: "conformance baseline", commit: s.revision } }));
-  const assessmentIndex = indexSources(baseline);
+  const index = indexSources(feature.docs, stored.length || unreadable.length
+    ? (error) => `Spec indexing unavailable: ${error}. Read the source and imported spec defects; document coverage was not assessed.`
+    : undefined);
+  // With nothing proposed, the baseline is the documents already indexed.
+  const assessmentIndex = snapshots && !snapshots.some((s) => s.purpose === "proposed") ? index : indexSources(
+    (snapshots ?? []).filter((s) => s.purpose === "baseline").map((s): SourceDoc => ({ path: s.location as DocPath, kind: s.kind, text: s.text, source: { ref: "conformance baseline", commit: s.revision } })),
+    (error) => `Conformance baseline indexing unavailable: ${error}. Implementation assessments list only the requirements they reviewed.`);
   const findings = runRules({ index, config: DEFAULT_CONFIG, prdChanges: null });
   const report: DriftReport = { schema: "tails.drift/1", source: "tails", commit: null, findings };
   const dir = join(home, REPORTS, slug);
-  for (const path of [join(home, REPORTS), dir]) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new TailsInputError(`${path}: report directories must not be symbolic links`);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    }
-  }
+  refuseSymlinks([join(home, REPORTS), dir], "report directories");
   const pages = renderSite(index, feature.docs, findings, { feature: { ...feature, notes }, readAt, assessments, assessmentIndex, unreadableAssessments: unreadable });
   rmSync(dir, { recursive: true, force: true });
   const write = (path: string, text: string) => {

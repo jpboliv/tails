@@ -5,6 +5,9 @@ import { esc, renderInline } from "./render-md.js";
 import { BROWSE_JS, icon, WORKSPACE_CSS } from "./workspace.js";
 import { DOCUMENT_NAV_JS } from "./document-nav.js";
 
+/** Attributes for every link that leaves the report. */
+export const OUT = ' rel="noopener noreferrer nofollow"';
+
 export { esc };
 
 /** One line of spec text rendered as GitHub would render it inline, with matched words marked. */

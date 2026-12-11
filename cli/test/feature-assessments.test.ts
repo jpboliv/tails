@@ -114,13 +114,47 @@ test("aggregation preserves conflicting PR scopes and excludes stale or supersed
 test("ticket-defined scope cannot contribute current evidence when the ticket was unavailable", () => {
   const f = feature();
   const a = assessment();
-  const [run] = assessFreshness([stored({
-    ...a, scope: { basis: "ticket", tickets: ["APP-1"], description: "Scope from APP-1" },
-    not_checked: [{ source: "APP-1", reason: "Ticket unavailable" }],
-  })], f, featureSnapshots(f, github()));
-  assert.equal(run!.codeSpecFreshness, "current");
-  assert.equal(run!.freshness, "unverified");
-  assert.equal(assessedRequirements(buildIndex(f.docs, DEFAULT_CONFIG), [run!])[0]?.outcome, "unassessed");
+  // The agent may label the scope inferred because the ticket it names could not be read.
+  for (const basis of ["ticket", "inferred"] as const) {
+    const [run] = assessFreshness([stored({
+      ...a, scope: { basis, tickets: ["APP-1"], description: "APP-1 unavailable; scope from the diff" },
+      not_checked: [{ source: "APP-1", reason: "Ticket unavailable" }],
+    })], f, featureSnapshots(f, github()));
+    assert.equal(run!.codeSpecFreshness, "current", basis);
+    assert.equal(run!.freshness, "unverified", basis);
+    assert.match(run!.reasons.join("\n"), /APP-1.*unverified/, basis);
+    assert.equal(assessedRequirements(buildIndex(f.docs, DEFAULT_CONFIG), [run!])[0]?.outcome, "unassessed", basis);
+  }
+  // An inferred scope that names no ticket is still current.
+  assert.equal(assessFreshness([stored()], f, featureSnapshots(f, github()))[0]!.freshness, "current");
+});
+
+test("a classic feature report refreshes when its conformance baseline cannot be used", () => {
+  const BROKEN = "# Queue design\n\nRecord IDs: `WL-<n>`.\n\n- **WL-01** Join returns 201.\n- **WL-01** Leave returns 204.\n";
+  const FIXED = "# Queue design\n\nRecord IDs: `WL-<n>`.\n\n- **WL-01** Join returns 201.\n- **WL-02** Leave returns 204.\n";
+  // The last entry is an imported review's freshness: an unindexable baseline is still the revision it reviewed.
+  const cases: [string, (gh: GitHub) => void, RegExp, string][] = [
+    // The docs PR fixes a duplicate ID that is still on its base branch.
+    ["base indexing error", (gh) => { gh.file = (_o, _r, ref) => ref === PROPOSED ? FIXED : BROKEN; }, /Conformance baseline indexing unavailable: .*WL-01 is already defined/, "current"],
+    ["unresolved base commit", (gh) => { gh.commit = () => null; }, /Conformance baseline unavailable: acme\/docs@main: cannot resolve the conformance baseline/, "unverified"],
+  ];
+  for (const [name, breakBaseline, note, freshness] of cases) {
+    for (const imported of [false, true]) {
+      const h = home();
+      if (imported) {
+        const file = join(tmp(), "result.json");
+        writeFileSync(file, JSON.stringify(assessment()));
+        importAssessment(h, "queue", file);
+      }
+      const gh = github();
+      breakBaseline(gh);
+      const report = renderFeature(h, "queue", gh, "now");
+      assert.ok(report.ids > 0, `${name}: the proposed documents are still indexed`);
+      assert.match(read(join(report.dir, "site/index.html")), note, name);
+      const runs = JSON.parse(read(join(report.dir, "assessments.json")));
+      assert.deepEqual(runs.map((r: { freshness: string }) => r.freshness), imported ? [freshness] : [], name);
+    }
+  }
 });
 
 test("a renamed spec uses the old path at the baseline, including when a file is selected explicitly", () => {
@@ -139,6 +173,46 @@ test("a renamed spec uses the old path at the baseline, including when a file is
       ["proposed", "acme/docs/tdds/renamed.md", PROPOSED], ["baseline", LOCATION, SPEC_SHA],
     ]);
     assert.equal(assessFreshness([stored()], f, snapshots)[0]?.freshness, "current");
+  }
+});
+
+test("a review of a spec that was renamed or dropped since is outdated, not unverified", () => {
+  const MERGED = "e".repeat(40);
+  for (const explicit of [false, true]) {
+    const gh = github();
+    const pull = gh.pull;
+    gh.pull = (ref) => ({ ...pull(ref), ...(ref.repo === "docs" ? { state: "merged" as const } : {}) });
+    gh.pullFiles = () => [{ path: "tdds/renamed.md", status: "renamed", previousPath: "tdds/queue.md" }];
+    gh.commit = () => MERGED;
+    gh.file = (_owner, _repo, ref, path) => ref === MERGED && path === "tdds/renamed.md" ? DOC : null;
+    const yaml = explicit ? YAML.replace("tdd: https://", "tdd:\n  link: https://").replace("/pull/2\n", "/pull/2\n  file: tdds/renamed.md\n") : YAML;
+    const f = buildFeature(parseFeature(yaml, "queue.yml"), "queue", gh);
+    const [run] = assessFreshness([stored()], f, featureSnapshots(f, gh));
+    assert.equal(run!.freshness, "outdated", `explicit file: ${explicit}`);
+    // A merged PR linked with file: is not asked for its file list, so the rename is unknown.
+    assert.match(run!.reasons.join("\n"), explicit
+      ? /tdds\/queue\.md: no longer a baseline spec of this feature/
+      : /tdds\/queue\.md: renamed to acme\/docs\/tdds\/renamed\.md/);
+  }
+  // The docs PR now carries a different spec: the reviewed one left the feature.
+  const gh = github();
+  gh.pullFiles = () => [{ path: "tdds/other.md", status: "modified" }];
+  const f = buildFeature(parseFeature(YAML, "queue.yml"), "queue", gh);
+  const [dropped] = assessFreshness([stored()], f, featureSnapshots(f, gh));
+  assert.equal(dropped!.freshness, "outdated");
+  assert.match(dropped!.reasons.join("\n"), /tdds\/queue\.md: no longer a baseline spec of this feature/);
+});
+
+test("sources Tails cannot read stay unverified rather than outdated", () => {
+  const f = feature();
+  const snapshots = featureSnapshots(f, github());
+  // The baseline could not be read at all, so a missing source proves nothing.
+  assert.equal(assessFreshness([stored()], f, null)[0]!.freshness, "unverified");
+  const a = assessment();
+  for (const location of ["acme/elsewhere/specs/extra.md", "https://linear.app/acme/document/queue-notes"]) {
+    const [run] = assessFreshness([stored({ ...a, sources: [...a.sources, { key: "extra", kind: "prd", location, revision: "2026-11-01T00:00:00Z", purpose: "baseline" }] })], f, snapshots);
+    assert.equal(run!.freshness, "unverified", location);
+    assert.match(run!.reasons.join("\n"), /current revision is unavailable/, location);
   }
 });
 
@@ -229,6 +303,7 @@ test("closed unmerged documentation heads never become the conformance baseline"
     const sources = featureSnapshots(f, gh);
     assert.equal(sources.find((s) => s.revision === PROPOSED)?.purpose, "proposed");
     assert.deepEqual(sources.filter((s) => s.purpose === "baseline").map((s) => s.revision), hasBaseline ? [SPEC_SHA] : []);
-    assert.equal(assessFreshness([stored()], f, sources)[0]!.freshness, hasBaseline ? "current" : "unverified");
+    // Without a baseline copy, the reviewed file is gone from a base branch Tails could read.
+    assert.equal(assessFreshness([stored()], f, sources)[0]!.freshness, hasBaseline ? "current" : "outdated");
   }
 });

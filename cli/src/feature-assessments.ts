@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseAssessment, prKey, type Assessment, type AssessmentResult, type Outcome } from "./assessment.js";
-import { buildFeature, checkSlug, parsePr, readFeature, type Feature, type GitHub } from "./feature.js";
+import { buildFeature, checkSlug, parsePr, readFeature, renamesIn, type Feature, type GitHub } from "./feature.js";
 import { TailsInputError, type SpecIndex } from "./model.js";
 import { skillsCommand } from "./skills.js";
-import { toJson } from "./util.js";
+import { refuseSymlinks, toJson } from "./util.js";
 import { isRetired } from "./reader.js";
 
 export interface SpecSnapshot {
@@ -37,16 +37,12 @@ export interface AssessedRequirement {
   readonly source: string;
   readonly text: string;
   readonly outcome: Outcome | "mixed" | "unassessed";
-  readonly evidence: readonly { readonly run: string; readonly pr: string; readonly result: AssessmentResult; readonly freshness: AssessmentRun["freshness"]; readonly superseded: boolean }[];
+  readonly evidence: readonly { readonly run: AssessmentRun; readonly result: AssessmentResult }[];
 }
 
 function assessmentDir(home: string, slug: string): string {
   checkSlug(slug);
-  for (const path of [join(home, "assessments"), join(home, "assessments", slug)]) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new TailsInputError(`${path}: assessment directories must not be symbolic links`);
-    } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-  }
+  refuseSymlinks([join(home, "assessments"), join(home, "assessments", slug)], "assessment directories");
   return join(home, "assessments", slug);
 }
 
@@ -57,9 +53,8 @@ export function readAssessments(home: string, slug: string): { assessments: Stor
   if (!existsSync(dir)) return { assessments, unreadable };
   for (const p of readdirSync(dir).filter((p) => /^[a-f0-9]{64}\.json$/.test(p)).sort()) {
     const file = join(dir, p);
-    if (lstatSync(file).isSymbolicLink()) throw new TailsInputError(`${file}: assessment files must not be symbolic links`);
     const report = file.replace(/\.json$/, ".md");
-    if (existsSync(report) && lstatSync(report).isSymbolicLink()) throw new TailsInputError(`${report}: assessment files must not be symbolic links`);
+    refuseSymlinks([file, report], "assessment files");
     try {
       assessments.push({ id: p.slice(0, -5), assessment: parseAssessment(readFileSync(file, "utf8"), file), report: existsSync(report) ? readFileSync(report, "utf8") : null });
     } catch (e) {
@@ -75,7 +70,7 @@ export function importAssessment(home: string, slug: string, file: string, repor
   const assessment = parseAssessment(readFileSync(file, "utf8"), file);
   if (!spec.implementation.some((link) => {
     const pr = parsePr(link)!;
-    return `${pr.owner}/${pr.repo}#${pr.number}` === prKey(assessment.pr);
+    return prKey({ repo: `${pr.owner}/${pr.repo}`, number: pr.number }) === prKey(assessment.pr);
   })) throw new TailsInputError(`${file}: ${prKey(assessment.pr)} is not an implementation PR linked to ${slug}`);
   const text = toJson(assessment);
   const id = createHash("sha256").update(text).digest("hex");
@@ -99,7 +94,8 @@ export function importAssessment(home: string, slug: string, file: string, repor
 /** Keep proposed specs visible while independently resolving the accepted baseline for conformance. */
 export function featureSnapshots(feature: Feature, github: GitHub): SpecSnapshot[] {
   const snapshots: SpecSnapshot[] = [];
-  const commits = new Map<string, string | null>();
+  // A merged source already resolved its base branch; reuse it for an open PR against the same branch.
+  const commits = new Map<string, string | null>(feature.sources.flatMap((s) => s.pull?.state === "merged" ? [[`${s.pull.repo}@${s.pull.baseRef}`, s.readFrom.commit] as const] : []));
   for (const doc of feature.docs) {
     const source = feature.sources.find((s) => s.docs.includes(doc.path))!;
     const proposed = source.pull !== null && source.pull.state !== "merged";
@@ -111,8 +107,13 @@ export function featureSnapshots(feature: Feature, github: GitHub): SpecSnapshot
     if (!commits.has(key)) commits.set(key, github.commit(owner!, repo!, ref));
     const revision = commits.get(key);
     if (!revision) throw new TailsInputError(`${key}: cannot resolve the conformance baseline`);
-    const baselinePath = source.renamedFrom?.[doc.path] ?? path.join("/");
-    const text = github.file(owner!, repo!, revision, baselinePath);
+    let baselinePath = source.renamedFrom?.[doc.path] ?? path.join("/");
+    let text = github.file(owner!, repo!, revision, baselinePath);
+    if (text === null && !source.renamedFrom) {
+      // A link naming its file skips the PR's file list; read it only now, when a rename could explain the gap.
+      const previous = renamesIn(github.pullFiles({ owner: owner!, repo: repo!, number: source.pull!.number }), owner!, repo!, [path.join("/")])[doc.path];
+      if (previous) text = github.file(owner!, repo!, revision, baselinePath = previous);
+    }
     if (text !== null) snapshots.push({ location: `${owner}/${repo}/${baselinePath}`, kind: doc.kind, revision, purpose: "baseline", text });
   }
   return snapshots;
@@ -137,17 +138,30 @@ export function prepareFeatureAssessment(home: string, slug: string, root: strin
   writeFileSync(join(out, "context.json"), toJson(context), { flag: "wx" });
 }
 
-export function assessFreshness(stored: readonly StoredAssessment[], feature: Feature, snapshots: readonly SpecSnapshot[]): AssessmentRun[] {
+/**
+ * `snapshots` is null when the baseline could not be read. Otherwise a reviewed GitHub spec missing
+ * from them has changed (renamed, removed or dropped from the feature) rather than being unreadable.
+ */
+export function assessFreshness(stored: readonly StoredAssessment[], feature: Feature, snapshots: readonly SpecSnapshot[] | null): AssessmentRun[] {
+  const repoOf = (location: string) => location.split("/").slice(0, 2).join("/");
+  const docRepos = new Set(feature.docs.map((d) => repoOf(d.path)));
+  const renamedTo = new Map<string, string>();
+  for (const s of feature.sources) for (const [to, from] of Object.entries(s.renamedFrom ?? {})) renamedTo.set(`${repoOf(to)}/${from}`, to);
+  const tracked = (location: string) => snapshots !== null && !/^https?:\/\//.test(location) && docRepos.has(repoOf(location));
   return stored.map((run) => {
     const a = run.assessment;
     const reasons: string[] = [];
     let outdated = false;
     let unverified = false;
-    let ticketUnverified = a.scope.basis === "ticket";
+    // Any ticket that defines or bounds the scope is unverifiable here, whatever basis the agent recorded.
+    // (A ticket basis always lists its tickets; parseAssessment enforces it.)
+    let ticketUnverified = a.scope.tickets.length > 0;
     if (ticketUnverified && !a.sources.some((s) => s.kind === "ticket")) {
-      reasons.push(`Ticket scope (${a.scope.tickets.join(", ")}) is unverified; no ticket revision was supplied.`);
+      const tickets = a.scope.tickets.join(", ");
+      reasons.push(a.scope.basis === "ticket" ? `Ticket scope (${tickets}) is unverified; no ticket revision was supplied.`
+        : `Scope references tickets (${tickets}) that are unverified; no ticket revision was supplied.`);
     }
-    const pr = feature.implementation.find((p) => `${p.repo}#${p.number}` === prKey(a.pr));
+    const pr = feature.implementation.find((p) => prKey(p) === prKey(a.pr));
     if (!pr) { unverified = true; reasons.push("PR is no longer linked to this feature."); }
     else if (pr.headSha !== a.pr.head_sha) { outdated = true; reasons.push("Implementation head changed since this review."); }
     for (const source of a.sources) {
@@ -156,8 +170,12 @@ export function assessFreshness(stored: readonly StoredAssessment[], feature: Fe
         reasons.push(`${source.location}: ticket scope is unverified; reviewed ${source.revision}. Tails cannot refresh ticket sources.`);
         continue;
       }
-      const now = snapshots.find((s) => s.location === source.location && s.purpose === source.purpose && s.kind === source.kind);
-      if (!now) {
+      const now = snapshots?.find((s) => s.location === source.location && s.purpose === source.purpose && s.kind === source.kind);
+      if (!now && tracked(source.location)) {
+        outdated = true;
+        const to = renamedTo.get(source.location);
+        reasons.push(to ? `${source.location}: renamed to ${to} since this review.` : `${source.location}: no longer a ${source.purpose} spec of this feature.`);
+      } else if (!now) {
         unverified = true;
         reasons.push(`${source.location}: current revision is unavailable; reviewed ${source.revision}.`);
       } else if (now.revision !== source.revision) {
@@ -171,6 +189,9 @@ export function assessFreshness(stored: readonly StoredAssessment[], feature: Fe
   });
 }
 
+/** Only a latest review at current revisions, with verified inputs, decides a current outcome. */
+export const countsAsCurrent = (run: Pick<AssessmentRun, "freshness" | "superseded">): boolean => run.freshness === "current" && !run.superseded;
+
 /** Combine explicit PR-scoped evidence. Unknown, old and superseded runs never turn a row green. */
 export function assessedRequirements(index: SpecIndex, runs: readonly AssessmentRun[]): AssessedRequirement[] {
   const rows = new Map<string, { id: string; source: string; text: string; evidence: AssessedRequirement["evidence"][number][] }>();
@@ -181,11 +202,11 @@ export function assessedRequirements(index: SpecIndex, runs: readonly Assessment
   for (const run of runs) for (const result of run.assessment.results) {
     const source = run.assessment.sources.find((s) => s.key === result.source)!;
     const row = rows.get(result.key) ?? { id: result.id, source: source.location, text: result.requirement, evidence: [] };
-    row.evidence.push({ run: run.id, pr: prKey(run.assessment.pr), result, freshness: run.freshness, superseded: run.superseded });
+    row.evidence.push({ run, result });
     rows.set(result.key, row);
   }
   return [...rows].map(([key, row]): AssessedRequirement => {
-    const current = row.evidence.filter((e) => e.freshness === "current" && !e.superseded);
+    const current = row.evidence.filter((e) => countsAsCurrent(e.run));
     const outcomes = new Set(current.map((e) => e.result.verdict));
     const outcome = outcomes.size > 1 ? "mixed" : current[0]?.result.verdict ?? "unassessed";
     return { key, ...row, outcome };

@@ -131,7 +131,10 @@ export function familySpec(family: Family): FamilySpec {
 const CITATION = /(?<![\w-])(FR-\d+(?:\.\d+)?|INV-\d+|TC-\d+|Q-\d+|SC-\d+|D\d+|S\d+|[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+)(?![\w-]|\.\d)/g;
 
 /** Short record IDs are document-scoped; an ordinary ticket reference is not a record citation. */
-export const isShortRecord = (family: Family, id: string): boolean => family === "REC" && /^[A-Z][A-Z0-9]*-\d+$/.test(id);
+export const isShortRecord = (family: Family, id: string): boolean => family === "REC" && shortRecordPrefix(id) !== undefined;
+
+/** The namespace of a well-formed short record ID: `WL` for `WL-01`. */
+export const shortRecordPrefix = (id: string): string | undefined => /^([A-Z][A-Z0-9]*)-\d+$/.exec(id)?.[1];
 
 export interface Token {
   readonly id: string;
