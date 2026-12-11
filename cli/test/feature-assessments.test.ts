@@ -111,6 +111,37 @@ test("aggregation preserves conflicting PR scopes and excludes stale or supersed
   assert.equal(assessedRequirements(ix, assessFreshness([stored()], f, []))[0]!.outcome, "unassessed");
 });
 
+test("ticket-defined scope cannot contribute current evidence when the ticket was unavailable", () => {
+  const f = feature();
+  const a = assessment();
+  const [run] = assessFreshness([stored({
+    ...a, scope: { basis: "ticket", tickets: ["APP-1"], description: "Scope from APP-1" },
+    not_checked: [{ source: "APP-1", reason: "Ticket unavailable" }],
+  })], f, featureSnapshots(f, github()));
+  assert.equal(run!.codeSpecFreshness, "current");
+  assert.equal(run!.freshness, "unverified");
+  assert.equal(assessedRequirements(buildIndex(f.docs, DEFAULT_CONFIG), [run!])[0]?.outcome, "unassessed");
+});
+
+test("a renamed spec uses the old path at the baseline, including when a file is selected explicitly", () => {
+  for (const explicit of [false, true]) {
+    const gh = github();
+    gh.pullFiles = () => [{ path: "tdds/renamed.md", status: "renamed", previousPath: "tdds/queue.md" }];
+    gh.file = (_owner, _repo, ref, path) => {
+      if (ref === SPEC_SHA && path === "tdds/queue.md") return DOC;
+      if (ref === PROPOSED && path === "tdds/renamed.md") return DOC.replace("201", "200");
+      return null;
+    };
+    const yaml = explicit ? YAML.replace("tdd: https://", "tdd:\n  link: https://").replace("/pull/2\n", "/pull/2\n  file: tdds/renamed.md\n") : YAML;
+    const f = buildFeature(parseFeature(yaml, "queue.yml"), "queue", gh);
+    const snapshots = featureSnapshots(f, gh);
+    assert.deepEqual(snapshots.map((s) => [s.purpose, s.location, s.revision]), [
+      ["proposed", "acme/docs/tdds/renamed.md", PROPOSED], ["baseline", LOCATION, SPEC_SHA],
+    ]);
+    assert.equal(assessFreshness([stored()], f, snapshots)[0]?.freshness, "current");
+  }
+});
+
 test("assessment storage refuses directory symlinks", () => {
   const h = home();
   const outside = tmp();

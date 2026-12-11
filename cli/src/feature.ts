@@ -211,7 +211,7 @@ export interface PullRequest {
 export interface GitHub {
   pull(pr: PrRef): PullRequest;
   /** Files the pull request changes, with their status (added, modified, removed, renamed). */
-  pullFiles(pr: PrRef): readonly { readonly path: string; readonly status: string }[];
+  pullFiles(pr: PrRef): readonly { readonly path: string; readonly status: string; readonly previousPath?: string }[];
   /** A file's text at a ref, or null when it does not exist there. */
   file(owner: string, repo: string, ref: string, path: string): string | null;
   /** The commit a ref points at. */
@@ -255,13 +255,13 @@ export const githubCli: GitHub = {
     };
   },
   pullFiles({ owner, repo, number }) {
-    const out = gh(["api", "--paginate", `repos/${owner}/${repo}/pulls/${number}/files?per_page=100`, "--jq", ".[] | [.filename, .status] | @tsv"]);
+    const out = gh(["api", "--paginate", `repos/${owner}/${repo}/pulls/${number}/files?per_page=100`, "--jq", ".[] | [.filename, .status, .previous_filename // \"\"] | @tsv"]);
     return out
       .split("\n")
       .filter(Boolean)
       .map((l) => {
-        const [path = "", status = ""] = l.split("\t");
-        return { path, status };
+        const [path = "", status = "", previousPath] = l.split("\t");
+        return { path, status, ...(previousPath ? { previousPath } : {}) };
       });
   },
   file(owner, repo, ref, path) {
@@ -293,6 +293,7 @@ export interface FeatureSource {
   /** Where the text was read: the head of an open pull request, or the branch a merged one went into. */
   readonly readFrom: RefSource;
   readonly docs: readonly DocPath[];
+  readonly renamedFrom?: Readonly<Record<string, string>>;
 }
 
 export interface Feature {
@@ -327,13 +328,20 @@ export function buildFeature(spec: FeatureSpec, slug: string, github: GitHub): F
   for (const role of DOC_ROLES) {
     for (const l of spec.docs[role]) {
       const pr = parsePr(l.link);
+      const renamedFrom: Record<string, string> = {};
       let owner: string, repo: string, ref: string, paths: string[], pull: PullRequest | null = null;
       if (pr) {
         pull = github.pull(pr);
         ({ owner, repo } = pr);
         // A merged document lives on the branch it went into, where later pull requests may have changed it.
         ref = pull.state === "merged" ? pull.baseRef : pull.headSha;
-        paths = l.file ? [l.file] : pickDocs(role, github.pullFiles(pr), l.link);
+        const files = l.file && pull.state === "merged" ? [] : github.pullFiles(pr);
+        paths = l.file ? [l.file] : pickDocs(role, files, l.link);
+        for (const file of files) {
+          if (file.status === "renamed" && file.previousPath && paths.includes(file.path)) {
+            renamedFrom[`${owner}/${repo}/${file.path}`] = file.previousPath;
+          }
+        }
         if (pull.state === "closed") notes.push(`${ROLE_LABEL[role]}: ${pull.repo}#${pull.number} was closed without merging. Tails read it at its last commit.`);
       } else {
         const blob = parseBlob(l.link)!;
@@ -365,7 +373,7 @@ export function buildFeature(spec: FeatureSpec, slug: string, github: GitHub): F
         docs.set(path, { path, kind: ROLE_KIND[role], text, source: readFrom });
         mine.push(path);
       }
-      sources.push({ role, link: l.link, pull, readFrom, docs: mine });
+      sources.push({ role, link: l.link, pull, readFrom, docs: mine, ...(Object.keys(renamedFrom).length ? { renamedFrom } : {}) });
     }
   }
 

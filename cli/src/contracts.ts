@@ -34,7 +34,19 @@ export function completeContracts(lines: readonly string[], blocks: readonly Pla
     const verification = notes.filter((n) => n.ids.includes(entry.id)).map(({ line, text }) => ({ line, text }));
     const contract = [...lines.slice(entry.line - 1, end), ...verification.filter((n) => n.line < entry.line || n.line > end).map((n) => n.text)].join("\n").trim();
     // Whitespace inside payload literals and code can be part of the contract.
-    const hash = createHash("sha256").update(contract.replace(entry.id, "")).digest("hex").slice(0, 16) as TextHash;
+    const hashLines = lines.slice(entry.line - 1, end);
+    hashLines[0] = hashLines[0]!.replace(entry.id, "");
+    for (const note of verification) {
+      // The marker assigns the note to this record. Keep the other IDs and the actual check.
+      const normalizeMarker = (text: string) => text.replace(/^(\s*_Verify\s*\()([^)]*)/, (_, prefix: string, ids: string) =>
+        prefix + ids.split(",").filter((id) => id.trim() !== entry.id).join(","));
+      if (note.line >= entry.line && note.line <= end) {
+        hashLines[note.line - entry.line] = normalizeMarker(hashLines[note.line - entry.line]!);
+      } else {
+        hashLines.push(normalizeMarker(note.text));
+      }
+    }
+    const hash = createHash("sha256").update(hashLines.join("\n").trim()).digest("hex").slice(0, 16) as TextHash;
     return { ...entry, text: normalizeText(contract), text_hash: hash, end_line: end, verification };
   });
 }

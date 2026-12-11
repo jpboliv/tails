@@ -111,8 +111,9 @@ export function featureSnapshots(feature: Feature, github: GitHub): SpecSnapshot
     if (!commits.has(key)) commits.set(key, github.commit(owner!, repo!, ref));
     const revision = commits.get(key);
     if (!revision) throw new TailsInputError(`${key}: cannot resolve the conformance baseline`);
-    const text = github.file(owner!, repo!, revision, path.join("/"));
-    if (text !== null) snapshots.push({ location: doc.path, kind: doc.kind, revision, purpose: "baseline", text });
+    const baselinePath = source.renamedFrom?.[doc.path] ?? path.join("/");
+    const text = github.file(owner!, repo!, revision, baselinePath);
+    if (text !== null) snapshots.push({ location: `${owner}/${repo}/${baselinePath}`, kind: doc.kind, revision, purpose: "baseline", text });
   }
   return snapshots;
 }
@@ -142,7 +143,10 @@ export function assessFreshness(stored: readonly StoredAssessment[], feature: Fe
     const reasons: string[] = [];
     let outdated = false;
     let unverified = false;
-    let ticketUnverified = false;
+    let ticketUnverified = a.scope.basis === "ticket";
+    if (ticketUnverified && !a.sources.some((s) => s.kind === "ticket")) {
+      reasons.push(`Ticket scope (${a.scope.tickets.join(", ")}) is unverified; no ticket revision was supplied.`);
+    }
     const pr = feature.implementation.find((p) => `${p.repo}#${p.number}` === prKey(a.pr));
     if (!pr) { unverified = true; reasons.push("PR is no longer linked to this feature."); }
     else if (pr.headSha !== a.pr.head_sha) { outdated = true; reasons.push("Implementation head changed since this review."); }

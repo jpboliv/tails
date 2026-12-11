@@ -81,6 +81,14 @@ test("contract edits in nested tables, fenced code and shared verification are d
   assert.doesNotMatch(base.entries[0]!.text, /Errors return/);
 });
 
+test("renumbering a record and its verification marker still blocks a spec review", () => {
+  const source = "# Design\n\n- **EX-API-1** Return 201.\n\n_Verify (EX-API-1, EX-API-10):_ Assert the status.\n";
+  const read = (text: string) => index(doc("tdd", text));
+  const changed = source.replaceAll(/\bEX-API-1\b/g, "EX-API-2");
+  assert.deepEqual(review(read(source), read(changed), [], []).blockers.map((b) => b.kind), ["renumbered"]);
+  assert.notEqual(read(source).entries[0]?.text_hash, read(source.replace("EX-API-10", "EX-API-11")).entries[0]?.text_hash);
+});
+
 test("short IDs are scoped to their document and unrelated tickets do not become dangling records", () => {
   const result = index(
     doc("tdd", "# A\n\nRecord IDs: `WL-<n>`.\n\n- **WL-01** A.\n\nSee WL-02 and APP-42.\n", "tdd/a.md"),
